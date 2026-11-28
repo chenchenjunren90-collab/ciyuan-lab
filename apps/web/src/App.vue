@@ -24,6 +24,7 @@ import PythonFirstLesson from "./components/classroom/PythonFirstLesson.vue";
 import CourseClassroom from "./components/classroom/CourseClassroom.vue";
 import SettingsPanel from "./components/SettingsPanel.vue";
 import SearchTracePreview from "./components/SearchTracePreview.vue";
+import CourseMasterySummary from "./components/CourseMasterySummary.vue";
 import WelcomeExperience from "./components/WelcomeExperience.vue";
 import CountUp from "./components/CountUp.vue";
 import {
@@ -1200,8 +1201,9 @@ onBeforeUnmount(() => {
       <div class="brand" role="img" aria-label="词元研究所"><i class="brand-mark" aria-hidden="true"></i><div><strong>词元研究所</strong><small>LEARNING CORE</small></div></div>
       <nav class="course-nav" aria-label="选择课程">
         <p>课程索引</p>
-        <button v-for="item in courses" :key="item.id" :disabled="workspaceBusy" :class="{ active: courseId === item.id }" :aria-current="courseId === item.id ? 'page' : undefined" :title="item.title" @click="loadCourse(item.id)">
+        <button v-for="item in courses" :key="item.id" :disabled="workspaceBusy" :class="{ active: courseId === item.id }" :aria-current="courseId === item.id ? 'page' : undefined" :title="item.title" :aria-label="item.title" @click="loadCourse(item.id)">
           <b>{{ item.id === "data_structures" ? "DS" : item.id === "python" ? "PY" : "C" }}</b>
+          <em class="course-short-name">{{ item.id === "data_structures" ? "数据结构" : item.id === "python" ? "Python" : "C 语言" }}</em>
           <span><strong>{{ item.title }}</strong><small>{{ item.status === "offline_preview" ? "等待载入" : `${item.implemented_core_concepts} 个知识点` }}</small></span>
         </button>
       </nav>
@@ -1228,13 +1230,14 @@ onBeforeUnmount(() => {
       <div v-if="loading && !(tab === 'classroom' && activeClassroom)" class="loading" role="status" aria-live="polite"><i></i>正在同步课程与学情数据…</div>
 
       <template v-else-if="tab === 'overview'">
-        <section class="hero-card" :class="{ 'trace-overview': courseId === 'data_structures' }" v-reveal>
+        <section class="hero-card overview-hero" :class="{ 'trace-overview': courseId === 'data_structures' }" v-reveal>
           <div><h2>{{ next ? "下一步学习" : "从能力摸底开始" }}</h2><p>{{ nextReason || '先完成能力摸底，查看当前起点和推荐任务。' }}</p>
             <button v-if="next" v-ripple @click="openNextActivity">继续下一项学习</button>
             <button v-else v-ripple @click="startBaseline">{{ Object.keys(diagnosticAnswers).length && !diagnosticResult ? '继续能力摸底' : '开始能力摸底' }}</button>
           </div>
+          <CourseMasterySummary :knowledge="knowledge" :mastery-by-id="masteryMap"
+            :unavailable="Boolean((courseLoadError && !knowledge.length) || (learningLoadError && !profile))" />
           <SearchTracePreview v-if="courseId === 'data_structures'" />
-          <div class="mastery-orbit" :style="{ '--mastery': `${courseLoadError ? 0 : averageMastery * 3.6}deg` }"><div><strong>{{ (courseLoadError || learningLoadError || !hasLearningEvidence(profile)) ? "—" : "" }}<CountUp v-if="!courseLoadError && !learningLoadError && hasLearningEvidence(profile)" :value="averageMastery" />{{ (courseLoadError || learningLoadError || !hasLearningEvidence(profile)) ? "" : "%" }}</strong><span>{{ (courseLoadError || learningLoadError) ? "画像服务未连接" : !hasLearningEvidence(profile) ? "尚无客观测评" : "当前已测知识" }}<br />{{ (courseLoadError || learningLoadError || !hasLearningEvidence(profile)) ? "等待学习证据" : "平均掌握度" }}</span></div></div>
         </section>
         <section v-if="courseId === 'python'" class="classroom-invitation" v-reveal>
           <div class="invitation-copy">
