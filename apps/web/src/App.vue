@@ -54,6 +54,11 @@ const TRACE_LABELS: Record<string, string> = {
   course_tutor: "课程辅导",
   quality_supervisor: "质量监督",
 };
+const COURSE_LABELS: Record<CourseId, { code: string; shortName: string }> = {
+  c: { code: "C", shortName: "C 语言" },
+  python: { code: "PY", shortName: "Python" },
+  data_structures: { code: "DS", shortName: "数据结构" },
+};
 const OFFLINE_COURSES: CourseSummary[] = [
   { id: "c", title: "C 语言", status: "offline_preview", target_core_concepts: 40, implemented_core_concepts: 42, features: {} },
   { id: "python", title: "Python", status: "offline_preview", target_core_concepts: 40, implemented_core_concepts: 40, features: {} },
@@ -346,9 +351,9 @@ watch(uiPreferences, (value) => {
   window.history.replaceState(window.history.state, "", url);
 }, { deep: true, immediate: true });
 
-const viewportIsMobile = ref(window.innerWidth < 768);
+const viewportIsMobile = ref(window.innerWidth <= 820);
 function syncViewport(): void {
-  viewportIsMobile.value = window.innerWidth < 768;
+  viewportIsMobile.value = window.innerWidth <= 820;
 }
 const resolvedDevice = computed(() => (
   uiPreferences.deviceMode === "auto"
@@ -1201,10 +1206,18 @@ onBeforeUnmount(() => {
       <div class="brand" role="img" aria-label="词元研究所"><i class="brand-mark" aria-hidden="true"></i><div><strong>词元研究所</strong><small>LEARNING CORE</small></div></div>
       <nav class="course-nav" aria-label="选择课程">
         <p>课程索引</p>
-        <button v-for="item in courses" :key="item.id" :disabled="workspaceBusy" :class="{ active: courseId === item.id }" :aria-current="courseId === item.id ? 'page' : undefined" :title="item.title" :aria-label="item.title" @click="loadCourse(item.id)">
-          <b>{{ item.id === "data_structures" ? "DS" : item.id === "python" ? "PY" : "C" }}</b>
-          <em class="course-short-name">{{ item.id === "data_structures" ? "数据结构" : item.id === "python" ? "Python" : "C 语言" }}</em>
-          <span><strong>{{ item.title }}</strong><small>{{ item.status === "offline_preview" ? "等待载入" : `${item.implemented_core_concepts} 个知识点` }}</small></span>
+        <button v-for="item in courses" :key="item.id" type="button" :disabled="workspaceBusy"
+          :class="{ active: courseId === item.id }" :aria-current="courseId === item.id ? 'page' : undefined"
+          :title="item.title" :aria-label="item.title" @click="loadCourse(item.id)">
+          <b aria-hidden="true">{{ COURSE_LABELS[item.id].code }}</b>
+          <span>
+            <strong>{{ resolvedDevice === "mobile" ? COURSE_LABELS[item.id].shortName : item.title }}</strong>
+            <small>{{ item.status === "offline_preview" ? "等待载入" : `${item.implemented_core_concepts} 个知识点` }}</small>
+          </span>
+        </button>
+        <button v-if="courses.length" type="button" class="course-upcoming" disabled aria-label="机器学习，未开放">
+          <b aria-hidden="true">ML</b>
+          <span><strong>机器学习</strong><small>未开放</small></span>
         </button>
       </nav>
       <nav class="study-nav" aria-label="学习功能">
@@ -1216,14 +1229,19 @@ onBeforeUnmount(() => {
         <button :class="{ active: tab === 'projects' }" :aria-current="tab === 'projects' ? 'page' : undefined" @click="openProjects">项目实战</button>
       </nav>
       <div class="sidebar-progress"><div><span>课程进度</span><strong>{{ (loading || courseLoadError || learningLoadError) ? "—" : `${masteredCount}/${knowledge.length}` }}</strong></div><i><span :style="{ width: `${!courseLoadError && knowledge.length ? masteredCount / knowledge.length * 100 : 0}%` }"></span></i><small>由测评、练习和代码验证持续更新</small></div>
-      <div class="connection" :data-state="connection"><i></i> API {{ connection === "online" ? "服务正常" : connection === "offline" ? "未连接" : connection === "degraded" ? "部分功能暂不可用" : "连接中" }}</div>
+      <div class="connection" :data-state="connection"><i></i>{{ connection === "online" ? "课程服务已连接" : connection === "offline" ? "课程服务暂不可用" : connection === "degraded" ? "部分功能暂不可用" : "正在连接课程服务" }}</div>
     </aside>
 
     <main class="workspace" v-motion.change="tab">
       <header v-if="!classroomFocusMode" class="topbar">
         <div class="taskbar-title"><h1 ref="pageHeading" tabindex="-1">{{ PAGE_TITLES[tab] }}</h1><span>{{ selectedCourse?.title ?? "课程工作台" }}</span></div>
-        <div class="taskbar-status" :data-state="connection"><i></i><span><b>服务状态</b><small>{{ connection === "online" ? "课程服务已连接" : connection === "offline" ? "课程服务暂不可用" : connection === "degraded" ? "部分学习服务暂不可用" : "正在连接课程服务" }}</small></span></div>
-        <div class="taskbar-user"><span>{{ greeting }}</span><div class="taskbar-appearance"><ThemeToggle :theme="currentPalette" @select="toggleTheme" /><button class="settings-trigger" aria-label="打开个性化设置" @click="settingsOpen = true"><i aria-hidden="true">UI</i><span>界面设置</span></button></div></div>
+        <div class="taskbar-user">
+          <span>{{ greeting }}</span>
+          <div class="taskbar-appearance">
+            <ThemeToggle :theme="currentPalette" @select="toggleTheme" />
+            <button type="button" class="settings-trigger" aria-label="打开个性化设置" @click="settingsOpen = true">界面设置</button>
+          </div>
+        </div>
       </header>
       <div v-if="notice" class="notice" :data-tone="noticeTone" :role="noticeTone === 'error' ? 'alert' : 'status'" aria-live="polite"><span>{{ notice }}</span><button type="button" aria-label="关闭通知" @click="notice = ''">×</button></div>
       <section v-if="courseLoadError || learningLoadError" class="panel service-recovery" role="status"><p>{{ courseLoadError || learningLoadError }}</p><button class="secondary" :disabled="loading" @click="loadCourse(courseId)">重新载入课程</button></section>
