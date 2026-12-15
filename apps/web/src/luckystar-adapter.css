@@ -142,11 +142,17 @@ html[data-palette] :is(.welcome-experience,.study-shell,.settings-panel) .segmen
   font:400 14px/1.4 var(--font-body); color:var(--muted); background:transparent; box-shadow:none;
 }
 html[data-palette] :is(.welcome-experience,.study-shell,.settings-panel) .segment-rail > button:is([aria-pressed=true],[aria-current=step],.active) {
-  background:var(--thumb); border-color:var(--line); box-shadow:var(--thumb-shadow); color:var(--ink);
+  color:var(--ink);
+}
+html[data-palette] :is(.welcome-experience,.study-shell,.settings-panel) .segment-rail:not(.sliding-segments) > button:is([aria-pressed=true],[aria-current=step],.active) {
+  background:var(--thumb); border-color:var(--line); box-shadow:var(--thumb-shadow);
+}
+html[data-palette] :is(.welcome-experience,.study-shell,.settings-panel) .segment-rail.sliding-segments {
+  display:inline-grid; --segment-gap:2px; gap:var(--segment-gap);
 }
 html[data-palette] .segment-rail > button:focus-visible { outline:2px solid var(--accent-ink); outline-offset:-2px; }
 html[data-palette] :is(.welcome-experience,.study-shell,.settings-panel) .segment-rail.theme-switch {
-  padding:2px; gap:1px;
+  padding:2px; --segment-gap:1px;
 }
 html[data-palette] :is(.welcome-experience,.study-shell,.settings-panel) .theme-switch > button {
   min-width:44px; min-height:32px; padding:3px 10px; font-size:.8125rem;

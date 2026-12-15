@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { ref, watch } from "vue";
+import DeviceToggle from "./DeviceToggle.vue";
 import SearchTracePreview from "./SearchTracePreview.vue";
 import ThemeToggle from "./ThemeToggle.vue";
 import type { DeviceMode, PaletteId } from "../uiPreferences";
@@ -14,12 +15,6 @@ const emit = defineEmits<{
 
 const name = ref(props.displayName);
 watch(() => props.displayName, (value) => { name.value = value; });
-
-const deviceModes: { id: DeviceMode; label: string; icon: string }[] = [
-  { id: "auto", label: "自动", icon: "A" },
-  { id: "mobile", label: "手机", icon: "M" },
-  { id: "desktop", label: "电脑", icon: "D" },
-];
 
 function startLearning(): void {
   emit("start", name.value.trim() || "新同学");
@@ -53,7 +48,8 @@ function startLearning(): void {
         <li><b>验证与复盘</b><span>根据测试结果更新掌握度</span></li></ol>
     </section>
     <footer class="welcome-footer">
-      <span>界面布局</span><div class="segment-rail" role="group" aria-label="界面布局"><button v-for="item in deviceModes" :key="item.id" type="button" :aria-pressed="deviceMode === item.id" @click="emit('update-device', item.id)">{{ item.label }}</button></div>
+      <span>界面布局</span>
+      <DeviceToggle :mode="deviceMode" @select="emit('update-device', $event)" />
     </footer>
   </section>
 </template>
@@ -78,8 +74,6 @@ html[data-theme] .welcome-experience .welcome-copy h1 { font-family:var(--font-d
 .welcome-route li { display:grid; gap:5px; padding-block:10px; border-top:1px solid var(--line); }
 .welcome-route li span,.welcome-footer { font-size:13px; color:var(--muted); }
 .welcome-footer { flex-wrap:wrap; padding:10px 0 20px; }
-.welcome-footer button { min-height:44px; background:none; border:0; border-bottom:2px solid transparent; color:var(--muted); font:inherit; cursor:pointer; }
-.welcome-footer button[aria-pressed=true] { color:var(--ink); }
 :is(input,button):focus-visible { outline:2px solid currentColor; outline-offset:2px; }
 @media(max-width:760px) {
   .welcome-main { grid-template-columns:1fr; gap:28px; padding-block:28px; }
