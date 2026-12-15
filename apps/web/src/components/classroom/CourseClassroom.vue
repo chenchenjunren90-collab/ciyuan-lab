@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, ref, watch } from "vue";
 import { api, type ActivityDetail, type ActivitySummary, type KnowledgePoint, type KnowledgePointDetail, type LearnerProfile } from "../../services/api";
+import type { LearningActions } from "../../composables/useCourseWorkspace";
 import { serviceFailure, verificationUnavailable } from "../../services/workspaceState";
 import SafeMarkdown from "../SafeMarkdown.vue";
 import ClassroomCodeTask from "./ClassroomCodeTask.vue";
@@ -10,9 +11,15 @@ import AlgorithmLab from "./AlgorithmLab.vue";
 import { traceForConcept } from "./algorithmTrace";
 import { asCodeTask, chapters, courseNames, lessonScenes, orderKnowledge, readLessonPosition, recommendPoint, type FoundationCourse } from "./courseLearning";
 
-const props = defineProps<{ courseId: FoundationCourse; studentId: string; points: KnowledgePoint[]; profile: LearnerProfile | null }>();
-const emit = defineEmits<{ profileUpdated: [profile: LearnerProfile]; openProjects: []; openAssessment: [] }>();
-const selected = ref(""), point = ref<KnowledgePointDetail | null>(null), exercises = ref<ActivitySummary[]>([]);
+const props = defineProps<{
+  courseId: FoundationCourse; studentId: string; points: KnowledgePoint[]; activities: ActivitySummary[];
+  profile: LearnerProfile | null; actions: LearningActions;
+}>();
+const emit = defineEmits<{ openProjects: []; openAssessment: [] }>();
+const selected = ref(""), point = ref<KnowledgePointDetail | null>(null);
+const exercises = computed(() => props.activities.filter(item =>
+  item.type !== "project" && item.concept_ids.includes(selected.value)
+));
 const activity = ref<ActivityDetail | null>(null), view = ref("learn"), sceneIndex = ref(0);
 const loading = ref(false), taskLoading = ref(false), busy = ref(false), hintBusy = ref(false);
 const error = ref(""), taskError = ref(""), search = ref(""), code = ref(""), answer = ref("");
@@ -57,9 +64,12 @@ const task = computed(() => activity.value ? asCodeTask(activity.value) : null);
 const mastered = computed(() => new Set(props.profile?.mastery.filter(item => item.evidence_count > 0 && item.score >= .6).map(item => item.knowledge_point_id)));
 const prerequisites = computed(() => (point.value?.prerequisites ?? []).map(id => ({ id, title: props.points.find(item => item.id === id)?.title ?? "前置知识", mastered: mastered.value.has(id) })));
 const positionKey = () => `ciyuan-course-classroom:${props.studentId}:${props.courseId}`;
-const taskKey = () => `${positionKey()}:${activity.value?.id}:code`;
+const taskKey = () => {
+  const kind = activity.value?.type;
+  return `${positionKey()}:${activity.value?.id}:${kind === "code" || kind === "debug" ? "code" : "answer"}`;
+};
 function saveValue(key: string, value: string) { try { sessionStorage.setItem(key, value); } catch { /* Storage is optional; live work continues. */ } }
-function restoredCode(): string { try { return sessionStorage.getItem(taskKey()) ?? ""; } catch { return ""; } }
+function restoredDraft(): string | null { try { return sessionStorage.getItem(taskKey()); } catch { return null; } }
 
 async function selectPoint(id: string) {
   if (busy.value || !coursePoints.value.some(item => item.id === id)) return;
@@ -68,17 +78,15 @@ async function selectPoint(id: string) {
     syllabusToggle.value?.focus();
   }
   const token = ++scope; ++taskScope;
-  selected.value = id; point.value = null; activity.value = null; exercises.value = [];
+  selected.value = id; point.value = null; activity.value = null;
   error.value = ""; taskError.value = "";
   reflection.value = ""; result.value = null; hint.value = ""; hintBusy.value = false;
   view.value = "learn"; sceneIndex.value = 0; loading.value = true; taskLoading.value = false;
   try {
-    const [detail, items] = await Promise.all([api.knowledgePoint(props.courseId, id), api.activities(props.courseId, { knowledgePointId: id })]);
+    const detail = await api.knowledgePoint(props.courseId, id);
     if (!alive || token !== scope) return;
-    point.value = detail; exercises.value = items.filter(item => item.type !== "project");
+    point.value = detail;
     saveValue(positionKey(), id);
-    const first = exercises.value.find(item => item.type === "objective") ?? exercises.value[0];
-    if (first) void selectTask(first.id);
   } catch (cause) { if (alive && token === scope) error.value = serviceFailure(cause); }
   finally { if (alive && token === scope) loading.value = false; }
 }
@@ -91,27 +99,30 @@ async function selectTask(id: string) {
   try {
     const detail = await api.activity(props.courseId, id);
     if (!alive || token !== taskScope || lessonToken !== scope) return;
-    activity.value = detail; code.value = restoredCode() || asCodeTask(detail).starter_code;
+    activity.value = detail;
+    if (detail.type === "code" || detail.type === "debug") {
+      code.value = restoredDraft() ?? asCodeTask(detail).starter_code;
+    } else {
+      answer.value = restoredDraft() ?? "";
+    }
   } catch (cause) { if (alive && token === taskScope) taskError.value = serviceFailure(cause); }
   finally { if (alive && token === taskScope) taskLoading.value = false; }
 }
 async function submit() {
   const current = activity.value;
   if (!current || busy.value || taskLoading.value) return;
+  if (!props.profile) { emit("openAssessment"); return; }
   const isCode = current.type === "code" || current.type === "debug";
   if (!(isCode ? code.value : answer.value).trim()) { taskError.value = "请先填写答案。"; return; }
   const token = taskScope;
   const submittedSource = code.value;
   busy.value = true; taskError.value = ""; result.value = null;
   try {
-    const response = await api.submit(props.studentId, props.courseId, current.id, isCode
+    const response = await props.actions.submitExercise(current.id, isCode
       ? { language: current.evaluation.runtime?.language, source_code: submittedSource }
       : { response: answer.value });
     if (!alive || token !== taskScope) return;
     result.value = isCode ? { ...response, submittedSource } : response;
-    const mastery = new Map((props.profile?.mastery ?? []).map(item => [item.knowledge_point_id, item]));
-    response.mastery_updated.forEach(item => mastery.set(item.knowledge_point_id, item));
-    emit("profileUpdated", { student_id: props.studentId, course_id: props.courseId, mastery: [...mastery.values()] });
   } catch (cause) { if (alive && token === taskScope) taskError.value = serviceFailure(cause); }
   finally { if (alive && token === taskScope) busy.value = false; }
 }
@@ -130,6 +141,14 @@ async function requestHint() {
   } catch (cause) { if (alive && token === taskScope) taskError.value = serviceFailure(cause); }
   finally { if (alive && token === taskScope) hintBusy.value = false; }
 }
+watch([view, point, exercises], () => {
+  if (view.value !== "practice" || !point.value || activity.value || taskLoading.value) return;
+  const first = exercises.value.find(item => item.type === "objective") ?? exercises.value[0];
+  if (first) void selectTask(first.id);
+});
+watch(answer, value => {
+  if (activity.value) saveValue(taskKey(), value);
+});
 watch(code, value => {
   hint.value = "";
   hintLevel.value = 0;
@@ -188,12 +207,12 @@ onBeforeUnmount(() => { alive = false; ++scope; ++taskScope; });
           <section v-else-if="view === 'practice'" class="practice">
             <nav class="task-picker" aria-label="本节练习"><button v-for="item in exercises" :key="item.id" :disabled="busy" :aria-pressed="activity?.id === item.id" @click="selectTask(item.id)">{{ item.title }}</button></nav>
             <p v-if="taskLoading" role="status">正在读取题目…</p><p v-if="taskError" role="alert">{{ taskError }}</p>
-            <template v-if="activity && !taskLoading"><ClassroomCodeTask v-if="task && ['code','debug'].includes(activity.type)" v-model="code" :task="task" :language="activity.evaluation.runtime?.language" :result="result" :loading="busy" :hint="hint" :hint-loading="hintBusy" :hint-exhausted="hintLevel >= 3" label="本节编程任务" @submit="submit" @hint="requestHint" />
-              <form v-else @submit.prevent="submit"><h3>{{ activity.title }}</h3><SafeMarkdown :source="activity.prompt ?? ''" /><fieldset v-if="activity.evaluation.options" :disabled="busy"><legend>选择答案</legend><label v-for="option in activity.evaluation.options" :key="option.id"><input v-model="answer" type="radio" :value="option.id" :name="activity.id" />{{ option.id }}. {{ option.text }}</label></fieldset><textarea v-else v-model="answer" :disabled="busy" rows="5" aria-label="练习答案" /><button :disabled="busy" type="submit">{{ busy ? '正在验证…' : '提交并验证' }}</button><div v-if="result" role="status"><b>{{ verificationUnavailable(result) ? '验证服务暂不可用' : !result.verification ? '评分反馈' : result.verification.accepted ? '验证通过' : '查看反馈后再试' }}</b><p>{{ result.feedback }}</p></div></form>
+            <template v-if="activity && !taskLoading"><ClassroomCodeTask v-if="task && ['code','debug'].includes(activity.type)" v-model="code" :task="task" :language="activity.evaluation.runtime?.language" :result="result" :loading="busy" :hint="hint" :hint-loading="hintBusy" :hint-exhausted="hintLevel >= 3" label="本节编程任务" :needs-assessment="!profile" @assessment="emit('openAssessment')" @submit="submit" @hint="requestHint" />
+              <form v-else @submit.prevent="submit"><h3>{{ activity.title }}</h3><SafeMarkdown :source="activity.prompt ?? ''" /><fieldset v-if="activity.evaluation.options" :disabled="busy"><legend>选择答案</legend><label v-for="option in activity.evaluation.options" :key="option.id"><input v-model="answer" type="radio" :value="option.id" :name="activity.id" />{{ option.id }}. {{ option.text }}</label></fieldset><textarea v-else v-model="answer" :disabled="busy" rows="5" aria-label="练习答案" /><button v-if="!profile" type="button" @click="emit('openAssessment')">先完成测评再提交</button><button v-else :disabled="busy" type="submit">{{ busy ? '正在验证…' : '提交并验证' }}</button><div v-if="result" role="status"><b>{{ verificationUnavailable(result) ? '验证服务暂不可用' : !result.verification ? '评分反馈' : result.verification.accepted ? '验证通过' : '查看反馈后再试' }}</b><p>{{ result.feedback }}</p></div></form>
               <p v-if="result && activity.reflection_prompt">复盘：{{ activity.reflection_prompt }}</p><button v-if="result && !verificationUnavailable(result)" :disabled="busy || !recommended" @click="selectPoint(recommended)">继续推荐知识点 →</button>
             </template><p v-else-if="!taskLoading && !exercises.length">本知识点暂无可用练习。</p>
           </section>
-          <CourseQuestionPanel v-show="view === 'ask'" :key="selected" :student-id="studentId" :course-id="courseId" />
+          <CourseQuestionPanel v-show="view === 'ask'" :key="selected" :student-id="studentId" :course-id="courseId" :point-id="selected" />
         </template><p v-else>课程目录载入后即可选择知识点开始学习。</p>
       </section>
     </div>

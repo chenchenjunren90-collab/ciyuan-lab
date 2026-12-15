@@ -2,40 +2,44 @@
 import { nextTick, onBeforeUnmount, ref, watch } from "vue";
 import { api, type CourseId, type QaResponse } from "../../services/api";
 import { qaFeedbackLabel, serviceFailure } from "../../services/workspaceState";
+import AnswerSources from "../AnswerSources.vue";
 import SafeMarkdown from "../SafeMarkdown.vue";
 
-const props = defineProps<{ studentId: string; courseId: CourseId; reference?: { label: string; question: string; pointId: string } }>();
+const props = defineProps<{ studentId: string; courseId: CourseId; pointId?: string; reference?: { label: string; question: string; pointId: string } }>();
 const draft = ref(""), sent = ref(""), error = ref(""), busy = ref(false);
 const reply = ref<QaResponse | null>(null);
 const editor = ref<HTMLTextAreaElement>();
-let requestId = 0;
+let pending: AbortController | undefined;
 watch(() => props.reference, async reference => {
-  if (!reference) return;
-  ++requestId;
+  pending?.abort();
   busy.value = false;
   reply.value = null;
   sent.value = error.value = "";
-  draft.value = reference.question;
+  draft.value = reference?.question ?? "";
+  if (!reference) return;
   await nextTick();
   editor.value?.focus();
 });
-onBeforeUnmount(() => ++requestId);
+onBeforeUnmount(() => pending?.abort());
 
 async function ask() {
   const question = draft.value.trim();
   if (question.length < 2 || busy.value) return;
-  const id = ++requestId;
+  pending = new AbortController();
+  const { signal } = pending;
   busy.value = true;
   sent.value = question;
   reply.value = null;
   error.value = "";
   try {
-    const response = await api.ask(props.studentId, props.courseId, question, props.reference?.pointId);
-    if (id === requestId) reply.value = response;
+    const response = await api.ask(
+      props.studentId, props.courseId, question, props.reference?.pointId ?? props.pointId, signal,
+    );
+    if (!signal.aborted) reply.value = response;
   } catch (cause) {
-    if (id === requestId) error.value = serviceFailure(cause);
+    if (!signal.aborted) error.value = serviceFailure(cause);
   } finally {
-    if (id === requestId) busy.value = false;
+    if (!signal.aborted) busy.value = false;
   }
 }
 </script>
@@ -53,9 +57,7 @@ async function ask() {
     <section v-if="reply" aria-live="polite">
       <h4>{{ qaFeedbackLabel(reply) }}</h4>
       <SafeMarkdown :source="reply.answer || '当前课程资料依据不足。'" />
-      <details v-if="reply.citations.length"><summary>查看依据（{{ reply.citations.length }}）</summary>
-        <ul><li v-for="item in reply.citations" :key="item.chunk_id">{{ item.source_title || item.source_id }}<br>{{ item.source_id }} · {{ item.chunk_id }}</li></ul>
-      </details>
+      <AnswerSources :citations="reply.citations" />
       <details><summary>已发送的问题</summary><p class="sent">{{ sent }}</p></details>
       <details><summary>检索与复核过程</summary><p v-for="step in reply.trace" :key="step.component + step.detail">{{ step.detail }}</p></details>
     </section>

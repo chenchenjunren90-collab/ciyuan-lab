@@ -1,27 +1,26 @@
 <script setup lang="ts">
-import ProjectStudio from "./components/ProjectStudio.vue";
+import { useCourseWorkspace, type LearningActions } from "./composables/useCourseWorkspace";
+import AnswerSources from "./components/AnswerSources.vue";
 import { currentVerification, type ReviewedSubmission } from "./services/submittedCode";
 import { projectCheck, readProjectChecks, type ProjectCheck } from "./services/projectChecks";
 import DiagnosticAssessment from "./components/DiagnosticAssessment.vue";
 import { beginnerDiagnosticAnswers } from "./services/beginnerDiagnostic";
 import { createWorkspaceNavigation, workspaceScrollY, type WorkspacePage } from "./services/workspaceNavigation";
 import { motionDirective as vMotion } from "./directives/motion";
-import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
+import { computed, defineAsyncComponent, h, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
 
 import {
-  ACCESS_CODE_REQUIRED_EVENT, ApiError, api, setAccessCode,
+  ACCESS_CODE_REQUIRED_EVENT, api, setAccessCode,
   type ActivityDetail, type ActivitySummary, type CourseId, type CourseSummary,
-  type DiagnosticPhase, type DiagnosticQuiz, type DiagnosticSubmissionResult,
-  type HintResponse, type KnowledgePoint, type KnowledgePointDetail, type LearnerProfile,
-  type NextActivity, type PlanStage, type ProjectSubmissionResponse, type QaResponse,
+  type DiagnosticPhase, type DiagnosticSubmissionResult,
+  type HintResponse, type KnowledgePoint, type KnowledgePointDetail,
+  type ProjectSubmissionResponse, type QaResponse,
   type GeneratedCodeProblem, type GeneratedProblemSubmissionResponse,
   type GeneratedScenarioProject, type ScenarioContext
 } from "./services/api";
-import { createRequestScope, hasLearningEvidence, loadCourseWorkspace, measuredMastery, qaFeedbackLabel, readProjectDraft, readSavedIds, serviceFailure, verificationUnavailable } from "./services/workspaceState";
+import { createRequestScope, hasLearningEvidence, measuredMastery, qaFeedbackLabel, readProjectDraft, readSavedIds, serviceFailure, verificationUnavailable } from "./services/workspaceState";
 import SafeMarkdown from "./components/SafeMarkdown.vue";
 import ThemeToggle from "./components/ThemeToggle.vue";
-import PythonFirstLesson from "./components/classroom/PythonFirstLesson.vue";
-import CourseClassroom from "./components/classroom/CourseClassroom.vue";
 import SettingsPanel from "./components/SettingsPanel.vue";
 import SearchTracePreview from "./components/SearchTracePreview.vue";
 import CourseMasterySummary from "./components/CourseMasterySummary.vue";
@@ -45,8 +44,16 @@ import {
   type UiPreferences,
 } from "./uiPreferences";
 
+const errorComponent = () => h("section", { class: "panel", role: "alert" }, [
+  "页面资源载入失败，请检查网络。",
+  h("button", { class: "secondary", onClick: () => window.location.reload() }, "刷新页面"),
+]);
+const PythonFirstLesson = defineAsyncComponent({ loader: () => import("./components/classroom/PythonFirstLesson.vue"), errorComponent });
+const CourseClassroom = defineAsyncComponent({ loader: () => import("./components/classroom/CourseClassroom.vue"), errorComponent });
+const ProjectStudio = defineAsyncComponent({ loader: () => import("./components/ProjectStudio.vue"), errorComponent });
+
 type Tab = WorkspacePage;
-type ActivityFilter = "all" | "homework" | "code" | "debug" | "project";
+type ActivityFilter = "all" | "homework" | "code" | "debug";
 type ActivitySort = "recommended" | "catalog" | "shortest";
 type KnowledgeState = "mastered" | "learning" | "recommended" | "ready" | "locked" | "unassessed";
 const TRACE_LABELS: Record<string, string> = {
@@ -115,37 +122,34 @@ const settingsOpen = ref(false);
 const accountSwitching = ref(false);
 const accessGateOpen = ref(false);
 const accessCodeInput = ref("");
-const connection = ref<"connecting" | "online" | "offline" | "degraded">("connecting");
-const loading = ref(true);
-const diagnosticSubmitting = ref(false);
 const notice = ref("");
-const courseLoadError = ref("");
-const learningLoadError = ref("");
-const workspaceScope = createRequestScope();
+let questionRequest: AbortController | undefined;
 const activityScope = createRequestScope();
 const knowledgeScope = createRequestScope();
-const diagnosticScope = createRequestScope();
 const activityLoading = ref(false);
-const diagnosticLoading = ref(false);
 const pendingKnowledgeId = ref("");
 const hintLoading = ref(false);
 const tab = ref<Tab>(initialRoute.page);
-const courses = ref<CourseSummary[]>([]);
 const courseId = ref<CourseId>(initialRoute.course);
-const knowledge = ref<KnowledgePoint[]>([]);
+const workspace = useCourseWorkspace(api, studentId, courseId);
+const {
+  knowledge, activities, profile, next, stages, diagnostic, loading, connection, planLoading, diagnosticLoading, writing,
+  catalogError, knowledgeError, activitiesError, profileError, planError, diagnosticError, retrying,
+} = workspace;
+const courses = computed(() => workspace.courses.value.length ? workspace.courses.value : OFFLINE_COURSES);
 const selectedKnowledge = ref<KnowledgePointDetail | null>(null);
-const selectedHomework = ref<ActivitySummary | null>(null);
-const activities = ref<ActivitySummary[]>([]);
-const profile = ref<LearnerProfile | null>(null);
-const next = ref<NextActivity | null>(null);
-const stages = ref<PlanStage[]>([]);
+const selectedHomework = computed(() => {
+  const id = selectedKnowledge.value?.id;
+  return id ? activities.value.find(item =>
+    item.learning_stage === "after_class" && item.concept_ids.includes(id)
+  ) : undefined;
+});
 const activity = ref<ActivityDetail | null>(null);
-const diagnostic = ref<DiagnosticQuiz | null>(null);
-const diagnosticPhase = ref<DiagnosticPhase>("initial");
 const diagnosticAnswers = reactive<Record<string, string>>({});
 const diagnosticResult = ref<DiagnosticSubmissionResult | null>(null);
 const diagnosticQuestionIndex = ref(0);
-const question = ref("数据清洗时应该如何处理缺失值和异常记录？");
+const question = ref("");
+const sentQuestion = ref("");
 const qa = ref<QaResponse | null>(null);
 const qaLoading = ref(false);
 const answer = ref("");
@@ -199,7 +203,6 @@ const selectedKnowledgeLoading = ref(false);
 const pageHeading = ref<HTMLElement | null>(null);
 const knowledgeMapSection = ref<HTMLElement | null>(null);
 const knowledgeDetailSection = ref<HTMLElement | null>(null);
-const learnerContextResolved = ref(false);
 const genericMode = ref(false);
 const assessmentWarningOpen = ref(false);
 const assessmentWarningDialog = ref<HTMLElement | null>(null);
@@ -207,10 +210,10 @@ const assessmentWarningPrimaryAction = ref<HTMLButtonElement | null>(null);
 let assessmentWarningReturnFocus: HTMLElement | null = null;
 const pendingLearningTab = ref<"classroom" | "practice" | "projects">("classroom");
 const classroomFocusMode = ref(false);
-const activeClassroom = ref<InstanceType<typeof PythonFirstLesson> | null>(null);
 const savedProjectIds = ref<string[]>([]);
 const workedExampleExpanded = ref(false);
-const workspaceBusy = computed(() => submitting.value || diagnosticSubmitting.value || adaptiveLoading.value || projectSubmitting.value || qaLoading.value || projectGenerating.value);
+const workspaceBusy = computed(() => writing.value || submitting.value || adaptiveLoading.value
+  || projectSubmitting.value || projectGenerating.value);
 const pageNavigationScope = createRequestScope();
 let pendingHistoryNavigation = false;
 let previousScrollRestoration: ScrollRestoration = "auto";
@@ -245,9 +248,6 @@ async function restoreHistoryPage(): Promise<void> {
   classroomFocusMode.value = false;
   tab.value = route.page;
   if (route.course !== courseId.value) await loadCourse(route.course);
-  if (route.page === "assessment" && !diagnostic.value && !loading.value) {
-    await loadDiagnostic(hasLearningEvidence(profile.value) ? "reassessment" : "initial");
-  }
   await nextTick();
   if (!pageNavigationScope.isCurrent(token)) return;
   pageHeading.value?.focus({ preventScroll: true });
@@ -304,8 +304,6 @@ async function switchLocalAccount(id: string): Promise<void> {
     localStorage.setItem(STUDENT_ID_KEY, account.id);
     assessmentWarningOpen.value = false;
     classroomFocusMode.value = false;
-    learnerContextResolved.value = false;
-    genericMode.value = sessionStorage.getItem(genericModeKey()) === "true";
     await loadCourse(courseId.value);
     notice.value = `已切换到 ${account.displayName}，测评、课堂、练习与项目进度均为独立记录。`;
   } finally {
@@ -450,7 +448,7 @@ const recommendedActivities = computed(() => activities.value
   .sort((left, right) => activityRecommendationScore(right) - activityRecommendationScore(left)
     || left.estimated_minutes - right.estimated_minutes)
   .slice(0, 3));
-const lastActivity = computed(() => activities.value.find((item) => item.id === lastActivityId.value) ?? null);
+const lastActivity = computed(() => activities.value.find((item) => item.type !== "project" && item.id === lastActivityId.value) ?? null);
 const filteredActivities = computed(() => {
   const query = activityQuery.value.trim().toLowerCase();
   let items = activities.value.filter((item) => {
@@ -550,20 +548,28 @@ function closeProjectWorkspace(): void {
   cancelPendingDetails();
   activity.value = null;
 }
-function openClassroom(): void {
-  cancelPendingDetails();
-  if (courseId.value === "python" && !learnerContextResolved.value) {
-    notice.value = "正在读取能力画像，请稍后再进入课堂。";
+function openLearningPage(destination: "classroom" | "practice" | "projects"): void {
+  if (destination === "practice" && (projectSubmitting.value || projectGenerating.value)) {
+    notice.value = "项目正在处理，完成后即可切换练习。";
     return;
   }
-  if (courseId.value === "python" && learnerContextResolved.value && !hasLearningEvidence(profile.value) && !genericMode.value) {
-    pendingLearningTab.value = "classroom";
-    assessmentWarningOpen.value = true;
-    return;
+  cancelPendingDetails();
+  if (courseId.value === "python" && !profileError.value && !genericMode.value) {
+    if (loading.value) {
+      notice.value = "正在读取能力画像，请稍后再进入。";
+      return;
+    }
+    if (!hasLearningEvidence(profile.value)) {
+      requestGenericMode(destination);
+      return;
+    }
   }
   notice.value = "";
-  tab.value = "classroom";
+  tab.value = destination;
 }
+function openClassroom(): void { openLearningPage("classroom"); }
+function openPractice(): void { openLearningPage("practice"); }
+function openProjects(): void { openLearningPage("projects"); }
 function openOverview(): void {
   cancelPendingDetails();
   notice.value = "";
@@ -580,65 +586,38 @@ function openTutor(): void {
   tab.value = "tutor";
 }
 function onClassroomFocusChanged(active: boolean): void {
+  if (tab.value !== "classroom" || loading.value) return;
   classroomFocusMode.value = active;
   notice.value = active ? "已进入专注课堂；可从课堂顶部切换听课、交流、代码和资料。" : "课堂已暂停，学习进度已经保存。";
-}
-function openPractice(): void {
-  if (projectSubmitting.value || projectGenerating.value) {
-    notice.value = "项目正在处理，完成后即可切换练习。";
-    return;
-  }
-  persistProjectWorkspace();
-  cancelPendingDetails();
-  if (courseLoadError.value || learningLoadError.value) {
-    tab.value = "practice";
-    notice.value = courseLoadError.value || learningLoadError.value;
-    return;
-  }
-  if (courseId.value === "python" && !learnerContextResolved.value) {
-    notice.value = "正在读取能力画像；评估完成前暂不进入个性化练习。";
-    return;
-  }
-  if (courseId.value === "python" && learnerContextResolved.value && !hasLearningEvidence(profile.value) && !genericMode.value) {
-    pendingLearningTab.value = "practice";
-    assessmentWarningOpen.value = true;
-    return;
-  }
-  notice.value = "已进入练习工坊，可从题目列表或个性化挑战开始。";
-  if (activity.value?.type === "project") activity.value = null;
-  tab.value = "practice";
-}
-function openProjects(): void {
-  cancelPendingDetails();
-  if (courseLoadError.value || learningLoadError.value) {
-    tab.value = "projects";
-    notice.value = courseLoadError.value || learningLoadError.value;
-    return;
-  }
-  if (courseId.value === "python" && !learnerContextResolved.value) {
-    notice.value = "正在读取能力画像；稍后会显示每个项目的解锁依据。";
-    return;
-  }
-  if (courseId.value === "python" && learnerContextResolved.value && !hasLearningEvidence(profile.value) && !genericMode.value) {
-    pendingLearningTab.value = "projects";
-    assessmentWarningOpen.value = true;
-    return;
-  }
-  notice.value = "已进入项目实战；可以预览全部项目，达到前置能力后开始挑战。";
-  tab.value = "projects";
 }
 function genericModeKey(): string {
   return `ciyuan-generic-mode:${studentId.value}:python`;
 }
-function onProfileResolved(value: LearnerProfile | null): void {
-  if (value && (value.student_id !== studentId.value || value.course_id !== courseId.value)) return;
-  learnerContextResolved.value = true;
-  profile.value = value;
-  if (hasLearningEvidence(value)) {
+const classroomActions: LearningActions = {
+  submitExercise: workspace.submitExercise,
+  async submitAssessment(phase, answers) {
+    const result = await workspace.submitAssessment(phase, answers);
+    workspace.clearQuiz();
+    resetDiagnostic();
+    if (tab.value === "assessment") void loadDiagnostic();
+    return result;
+  },
+};
+watch(profile, (value) => {
+  if (courseId.value === "python" && hasLearningEvidence(value)) {
     genericMode.value = false;
     sessionStorage.removeItem(genericModeKey());
   }
-}
+});
+watch([tab, loading, profile, writing, welcomeOpen], ([page, busy, , saving, welcome]) => {
+  if (busy || saving || welcome) return;
+  if (page === "path" || ((page === "overview" || page === "practice") && !next.value)) {
+    void workspace.refreshPlan();
+  }
+  if (page === "assessment" && !diagnostic.value) {
+    void loadDiagnostic();
+  }
+});
 function requestGenericMode(destination: "classroom" | "practice" | "projects" = "classroom"): void {
   pendingLearningTab.value = destination;
   assessmentWarningOpen.value = true;
@@ -698,11 +677,9 @@ async function startBaseline(): Promise<void> {
   cancelPendingDetails();
   notice.value = "";
   tab.value = "assessment";
-  if (!diagnostic.value && !loading.value) {
-    await loadDiagnostic(hasLearningEvidence(profile.value) ? "reassessment" : "initial");
-  }
 }
 async function openKnowledgeMap(): Promise<void> {
+  cancelPendingDetails();
   tab.value = "overview";
   notice.value = "已打开课程知识地图；点击任一节点会自动定位到详细讲解。";
   await nextTick();
@@ -764,77 +741,41 @@ function knowledgeEvidenceText(item: KnowledgePoint): string {
   return item.prerequisites.length ? "前置知识已满足" : "可直接开始学习";
 }
 
+function resetDiagnostic(): void {
+  diagnosticResult.value = null;
+  diagnosticQuestionIndex.value = 0;
+  Object.keys(diagnosticAnswers).forEach((key) => delete diagnosticAnswers[key]);
+}
+
 async function loadCourse(id: CourseId): Promise<void> {
   if (workspaceBusy.value) return;
   persistProjectWorkspace();
-  const token = workspaceScope.begin();
-  activityScope.invalidate(); knowledgeScope.invalidate(); diagnosticScope.invalidate();
-  activityLoading.value = false; hintLoading.value = false; selectedKnowledgeLoading.value = false; diagnosticLoading.value = false;
-  pendingKnowledgeId.value = "";
-  courseId.value = id;
+  questionRequest?.abort();
+  qaLoading.value = false;
+  cancelPendingDetails();
+  activity.value = null;
   originProject.value = null;
   resumeProjectChecks.value = false;
   knowledgeQuery.value = ""; activityQuery.value = ""; activityFilter.value = "all"; activitySort.value = "recommended";
-  restorePracticeHistory();
-  learnerContextResolved.value = false;
   genericMode.value = sessionStorage.getItem(genericModeKey()) === "true";
   classroomFocusMode.value = false;
-  loading.value = true;
-  connection.value = "connecting";
   notice.value = "";
-  courseLoadError.value = "";
-  learningLoadError.value = "";
-  knowledge.value = []; activities.value = [];
-  profile.value = null; next.value = null; stages.value = [];
-  diagnostic.value = null; diagnosticResult.value = null;
-  diagnosticQuestionIndex.value = 0;
-  Object.keys(diagnosticAnswers).forEach((key) => delete diagnosticAnswers[key]);
-  qa.value = null; activity.value = null;
-  selectedKnowledge.value = null; selectedHomework.value = null;
+  resetDiagnostic();
+  qa.value = null; question.value = ""; sentQuestion.value = "";
+  selectedKnowledge.value = null;
   scenario.value = null; generatedProject.value = null; submission.value = null;
+  projectSubmission.value = null; hint.value = null; code.value = ""; answer.value = "";
   adaptiveProblem.value = null; adaptiveSubmission.value = null;
-  adaptiveCode.value = ""; adaptiveAttemptIndex.value = 1;
-  try {
-    const state = await loadCourseWorkspace(api, studentId.value, id);
-    if (!workspaceScope.isCurrent(token)) return;
-    courses.value = state.courses.length ? state.courses : OFFLINE_COURSES;
-    knowledge.value = state.knowledge;
-    activities.value = state.activities;
-    profile.value = state.profile;
-    next.value = state.next;
-    stages.value = state.stages;
-    diagnostic.value = state.diagnostic;
-    diagnosticPhase.value = hasLearningEvidence(state.profile) ? "reassessment" : "initial";
-    courseLoadError.value = state.catalogError;
-    learningLoadError.value = state.learningError;
-    // A failed profile request has still finished: keep the generic classroom
-    // available, while the service banner makes the missing learning data clear.
-    if (id === "python") onProfileResolved(state.profile);
-    connection.value = state.catalogError ? "offline" : state.learningError ? "degraded" : "online";
-    if (state.catalogError || state.learningError) notice.value = state.catalogError || state.learningError;
-  } finally {
-    if (workspaceScope.isCurrent(token)) loading.value = false;
-  }
+  adaptiveCode.value = ""; adaptiveSubmittedSource.value = ""; adaptiveAttemptIndex.value = 1;
+  if (await workspace.load(id)) restorePracticeHistory();
 }
 
-async function loadDiagnostic(phase: DiagnosticPhase): Promise<void> {
-  if (diagnosticSubmitting.value || diagnosticLoading.value) return;
-  const token = diagnosticScope.begin();
-  diagnosticLoading.value = true;
-  try {
-    const quiz = await api.diagnostic(courseId.value, phase);
-    if (!diagnosticScope.isCurrent(token)) return;
-    diagnostic.value = quiz;
-    diagnosticQuestionIndex.value = 0;
-    diagnosticPhase.value = quiz.phase;
-    diagnosticResult.value = null;
-    Object.keys(diagnosticAnswers).forEach((key) => delete diagnosticAnswers[key]);
-  } catch (error) { if (diagnosticScope.isCurrent(token)) fail(error); }
-  finally { if (diagnosticScope.isCurrent(token)) diagnosticLoading.value = false; }
+async function loadDiagnostic(phase?: DiagnosticPhase): Promise<void> {
+  if (!writing.value && await workspace.loadQuiz(phase)) resetDiagnostic();
 }
 
 async function skipInitialDiagnostic(): Promise<void> {
-  if (diagnosticSubmitting.value || diagnosticLoading.value || diagnosticResult.value) return;
+  if (writing.value || diagnosticLoading.value || diagnosticResult.value) return;
   const answers = beginnerDiagnosticAnswers(diagnostic.value, diagnosticAnswers);
   if (!answers) { notice.value = "当前摸底暂不支持跳过，请稍后重试或逐题作答。"; return; }
   Object.assign(diagnosticAnswers, answers);
@@ -842,28 +783,24 @@ async function skipInitialDiagnostic(): Promise<void> {
 }
 
 async function submitDiagnostic(): Promise<void> {
-  if (diagnosticSubmitting.value || diagnosticLoading.value || diagnosticResult.value) return;
+  if (writing.value || diagnosticLoading.value || diagnosticResult.value) return;
   if (!diagnostic.value || !diagnosticComplete.value) {
     notice.value = "请完成全部诊断题目后再提交。";
     return;
   }
   const currentDiagnostic = diagnostic.value;
   localStorage.setItem(STUDENT_ID_KEY, studentId.value);
-  diagnosticSubmitting.value = true;
   try {
-    const result = await api.submitDiagnostic(
-      studentId.value,
-      courseId.value,
-      diagnosticPhase.value,
+    const result = await workspace.submitAssessment(
+      currentDiagnostic.phase,
       currentDiagnostic.items.map((item) => ({
         exercise_id: item.exercise_id,
         response: diagnosticAnswers[item.exercise_id] ?? ""
       }))
     );
     diagnosticResult.value = result;
-    onProfileResolved(result.profile); stages.value = result.plan.stages; next.value = result.plan.next_activity;
     notice.value = `${result.phase === "initial" ? "初始诊断" : "阶段重测"}完成：${result.correct_count}/${result.total_count}，画像和学习路径已更新。`;
-  } catch (error) { fail(error) } finally { diagnosticSubmitting.value = false }
+  } catch (error) { fail(error) }
 }
 
 async function generateAdaptiveProblem(useNext = false): Promise<void> {
@@ -880,7 +817,6 @@ async function generateAdaptiveProblem(useNext = false): Promise<void> {
     adaptiveProblem.value = problem;
     adaptiveCode.value = problem.starter_code;
     adaptiveSubmission.value = null;
-    tab.value = "practice";
   } catch (error) { fail(error) } finally { adaptiveLoading.value = false }
 }
 
@@ -889,12 +825,9 @@ async function submitAdaptiveProblem(): Promise<void> {
   adaptiveLoading.value = true;
   try {
     const submittedSource = adaptiveCode.value;
-    const result = await api.submitAdaptiveProblem(
-      studentId.value, adaptiveProblem.value.problem_id, submittedSource
-    );
+    const result = await workspace.submitAdaptive(adaptiveProblem.value.problem_id, submittedSource);
     adaptiveSubmittedSource.value = submittedSource;
     adaptiveSubmission.value = result;
-    profile.value = result.profile;
     if (!verificationUnavailable(result)) adaptiveAttemptIndex.value += 1;
     notice.value = verificationUnavailable(result) ? result.feedback : result.verification.accepted
       ? "隐藏测试全部通过，学习画像已更新，并已准备下一道变式题。"
@@ -909,18 +842,25 @@ async function ask(): Promise<void> {
     notice.value = "问题太短，请补充一点描述后再提问。";
     return;
   }
-  const token = workspaceScope.capture();
-  qaLoading.value = true; qa.value = null;
+  questionRequest = new AbortController();
+  const { signal } = questionRequest;
+  qaLoading.value = true; qa.value = null; sentQuestion.value = trimmed;
   try {
-    const result = await api.ask(studentId.value, courseId.value, trimmed);
-    if (workspaceScope.isCurrent(token)) qa.value = result;
-  } catch (error) { if (workspaceScope.isCurrent(token)) fail(error); }
-  finally { qaLoading.value = false; }
+    const result = await api.ask(studentId.value, courseId.value, trimmed, undefined, signal);
+    if (!signal.aborted) qa.value = result;
+  } catch (error) { if (!signal.aborted) fail(error); }
+  finally { if (!signal.aborted) qaLoading.value = false; }
 }
 
 async function openActivity(id: string, destination?: "practice" | "projects", project: ActivityDetail | null = null): Promise<void> {
   if (submitting.value || projectSubmitting.value || projectGenerating.value) {
     notice.value = "当前任务正在处理，完成后即可切换练习或项目。";
+    return;
+  }
+  cancelPendingDetails();
+  if (activity.value?.id === id && originProject.value?.id === project?.id) {
+    tab.value = activity.value.type === "project" ? "projects" : "practice";
+    notice.value = "";
     return;
   }
   const token = activityScope.begin();
@@ -942,8 +882,10 @@ async function openActivity(id: string, destination?: "practice" | "projects", p
     resumeProjectChecks.value = originProject.value?.id === loaded.id;
     originProject.value = project;
     activity.value = loaded;
-    lastActivityId.value = id;
-    localStorage.setItem(practiceHistoryKey(), id);
+    if (loaded.type !== "project") {
+      lastActivityId.value = id;
+      localStorage.setItem(practiceHistoryKey(), id);
+    }
     answer.value = ""; submission.value = null; scenario.value = context;
     generatedProject.value = null;
     hint.value = null; hintLevel.value = 1; projectSubmission.value = null;
@@ -967,18 +909,15 @@ async function openActivity(id: string, destination?: "practice" | "projects", p
 }
 
 async function openKnowledgePoint(id: string): Promise<void> {
+  cancelPendingDetails();
   const token = knowledgeScope.begin();
   pendingKnowledgeId.value = id;
   selectedKnowledgeLoading.value = true;
   notice.value = `正在打开知识点 ${id}…`;
   try {
-    const [knowledgePoint, homework] = await Promise.all([
-      api.knowledgePoint(courseId.value, id),
-      api.activities(courseId.value, { knowledgePointId: id, learningStage: "after_class" })
-    ]);
+    const knowledgePoint = await api.knowledgePoint(courseId.value, id);
     if (!knowledgeScope.isCurrent(token)) return;
     selectedKnowledge.value = knowledgePoint;
-    selectedHomework.value = homework[0] ?? null;
     workedExampleExpanded.value = false;
     tab.value = "overview";
     await nextTick();
@@ -992,7 +931,7 @@ async function openKnowledgePoint(id: string): Promise<void> {
 function closeKnowledgePoint(): void {
   knowledgeScope.invalidate();
   selectedKnowledgeLoading.value = false; pendingKnowledgeId.value = "";
-  selectedKnowledge.value = null; selectedHomework.value = null;
+  selectedKnowledge.value = null;
   notice.value = "知识点详情已收起。";
 }
 
@@ -1108,12 +1047,12 @@ async function submit(): Promise<void> {
   submitting.value = true;
   try {
     const submittedSource = code.value;
-    const result = await api.submit(studentId.value, courseId.value, activity.value.id,
+    const result = await workspace.submitExercise(activity.value.id,
       isCode ? { language: activity.value.evaluation.runtime?.language, source_code: submittedSource } : { response: answer.value });
     submission.value = isCode ? { ...result, submittedSource } : result;
-    profile.value = { student_id: studentId.value, course_id: courseId.value, mastery: submission.value.mastery_updated };
-    next.value = submission.value.next_activity;
-    notice.value = verificationUnavailable(submission.value) ? submission.value.feedback : submission.value.verification?.accepted ? "验证通过，学习画像已更新。" : "已返回可操作的验证反馈，请继续修改。";
+    notice.value = !result.verification || verificationUnavailable(result)
+      ? result.feedback
+      : result.verification.accepted ? "验证通过，学习画像已更新。" : "尚未通过全部测试，请查看验证反馈。";
     const check = projectCheck(result);
     if (originProject.value && check) {
       try { recordProjectCheck(originProject.value, activity.value.id, check); }
@@ -1148,8 +1087,9 @@ onBeforeUnmount(() => {
   pageNavigationScope.invalidate();
   window.removeEventListener("popstate", restoreHistoryPage);
   window.history.scrollRestoration = previousScrollRestoration;
-  workspaceScope.invalidate();
-  activityScope.invalidate(); knowledgeScope.invalidate(); diagnosticScope.invalidate();
+  questionRequest?.abort();
+  cancelPendingDetails();
+  workspace.dispose();
   if (noticeTimer) clearTimeout(noticeTimer);
   systemThemeQuery.removeEventListener("change", syncSystemTheme);
   window.removeEventListener("resize", syncViewport);
@@ -1208,7 +1148,7 @@ onBeforeUnmount(() => {
         <p>课程索引</p>
         <button v-for="item in courses" :key="item.id" type="button" :disabled="workspaceBusy"
           :class="{ active: courseId === item.id }" :aria-current="courseId === item.id ? 'page' : undefined"
-          :title="item.title" :aria-label="item.title" @click="loadCourse(item.id)">
+          :title="item.title" :aria-label="item.title" @click="item.id !== courseId && loadCourse(item.id)">
           <b aria-hidden="true">{{ COURSE_LABELS[item.id].code }}</b>
           <span>
             <strong>{{ resolvedDevice === "mobile" ? COURSE_LABELS[item.id].shortName : item.title }}</strong>
@@ -1228,7 +1168,7 @@ onBeforeUnmount(() => {
         <button :class="{ active: tab === 'practice' }" :aria-current="tab === 'practice' ? 'page' : undefined" @click="openPractice">练习工坊</button>
         <button :class="{ active: tab === 'projects' }" :aria-current="tab === 'projects' ? 'page' : undefined" @click="openProjects">项目实战</button>
       </nav>
-      <div class="sidebar-progress"><div><span>课程进度</span><strong>{{ (loading || courseLoadError || learningLoadError) ? "—" : `${masteredCount}/${knowledge.length}` }}</strong></div><i><span :style="{ width: `${!courseLoadError && knowledge.length ? masteredCount / knowledge.length * 100 : 0}%` }"></span></i><small>由测评、练习和代码验证持续更新</small></div>
+      <div class="sidebar-progress"><div><span>课程进度</span><strong>{{ (loading || knowledgeError || profileError) ? "—" : `${masteredCount}/${knowledge.length}` }}</strong></div><i><span :style="{ width: `${!knowledgeError && !profileError && knowledge.length ? masteredCount / knowledge.length * 100 : 0}%` }"></span></i><small>由测评、练习和代码验证持续更新</small></div>
       <div class="connection" :data-state="connection"><i></i>{{ connection === "online" ? "课程服务已连接" : connection === "offline" ? "课程服务暂不可用" : connection === "degraded" ? "部分功能暂不可用" : "正在连接课程服务" }}</div>
     </aside>
 
@@ -1244,17 +1184,28 @@ onBeforeUnmount(() => {
         </div>
       </header>
       <div v-if="notice" class="notice" :data-tone="noticeTone" :role="noticeTone === 'error' ? 'alert' : 'status'" aria-live="polite"><span>{{ notice }}</span><button type="button" aria-label="关闭通知" @click="notice = ''">×</button></div>
-      <section v-if="courseLoadError || learningLoadError" class="panel service-recovery" role="status"><p>{{ courseLoadError || learningLoadError }}</p><button class="secondary" :disabled="loading" @click="loadCourse(courseId)">重新载入课程</button></section>
-      <div v-if="loading && !(tab === 'classroom' && activeClassroom)" class="loading" role="status" aria-live="polite"><i></i>正在同步课程与学情数据…</div>
+      <section v-if="catalogError || profileError" class="panel service-recovery" role="status">
+        <p>{{ catalogError || profileError }}</p>
+        <button class="secondary" :disabled="retrying || workspaceBusy" @click="workspace.retry">
+          {{ retrying ? "正在同步…" : "重试未载入的内容" }}
+        </button>
+      </section>
+      <div v-if="loading" class="loading" role="status" aria-live="polite"><i></i>正在同步课程与学情数据…</div>
 
       <template v-else-if="tab === 'overview'">
         <section class="hero-card overview-hero" :class="{ 'trace-overview': courseId === 'data_structures' }" v-reveal>
-          <div><h2>{{ next ? "下一步学习" : "从能力摸底开始" }}</h2><p>{{ nextReason || '先完成能力摸底，查看当前起点和推荐任务。' }}</p>
+          <div v-if="profileError"><h2>暂时无法读取学情</h2><p>仍可浏览课程知识地图。</p></div>
+          <div v-else-if="hasLearningEvidence(profile) && !next" role="status">
+            <h2>{{ planLoading ? "正在更新学习路径…" : "推荐暂不可用" }}</h2>
+            <p>{{ planError || "可以先浏览知识地图或进入课堂。" }}</p>
+            <button v-if="planError" @click="workspace.refreshPlan">重新规划</button>
+          </div>
+          <div v-else><h2>{{ next ? "下一步学习" : "从能力摸底开始" }}</h2><p>{{ nextReason || '先完成能力摸底，查看当前起点和推荐任务。' }}</p>
             <button v-if="next" v-ripple @click="openNextActivity">继续下一项学习</button>
             <button v-else v-ripple @click="startBaseline">{{ Object.keys(diagnosticAnswers).length && !diagnosticResult ? '继续能力摸底' : '开始能力摸底' }}</button>
           </div>
           <CourseMasterySummary :knowledge="knowledge" :mastery-by-id="masteryMap"
-            :unavailable="Boolean((courseLoadError && !knowledge.length) || (learningLoadError && !profile))" />
+            :unavailable="Boolean(knowledgeError || profileError)" />
           <SearchTracePreview v-if="courseId === 'data_structures'" />
         </section>
         <section v-if="courseId === 'python'" class="classroom-invitation" v-reveal>
@@ -1269,20 +1220,20 @@ onBeforeUnmount(() => {
           <aside><button v-ripple @click="openClassroom">进入{{ courseId === 'c' ? ' C 语言' : '数据结构' }}课堂 <b>→</b></button></aside>
         </section>
         <section class="metrics" aria-label="学习成果与课程规模" v-reveal>
-          <article class="learning-metric"><span>已掌握知识点</span><strong><CountUp :value="(courseLoadError || learningLoadError) ? '—' : masteredCount" /></strong><small>{{ (courseLoadError || learningLoadError) ? "进度暂不可用" : "掌握度达到 60%" }}</small></article>
-          <article class="learning-metric"><span>已有学习证据</span><strong><CountUp :value="(courseLoadError || learningLoadError) ? '—' : measuredMastery(profile).length" /></strong><small>{{ (courseLoadError || learningLoadError) ? "进度暂不可用" : "有测评或练习记录的知识点" }}</small></article>
-          <article><span>课程知识点</span><strong><CountUp :value="courseLoadError ? '—' : knowledge.length" /></strong><small>{{ courseLoadError ? "课程索引未载入" : "本课程覆盖的知识点" }}</small></article>
-          <article><span>实践活动</span><strong><CountUp :value="courseLoadError ? '—' : activities.length" /></strong><small>{{ courseLoadError ? "练习目录未载入" : "练习与综合项目" }}</small></article>
+          <article class="learning-metric"><span>已掌握知识点</span><strong><CountUp :value="profileError ? '—' : masteredCount" /></strong><small>{{ profileError ? "进度暂不可用" : "掌握度达到 60%" }}</small></article>
+          <article class="learning-metric"><span>已有学习证据</span><strong><CountUp :value="profileError ? '—' : measuredMastery(profile).length" /></strong><small>{{ profileError ? "进度暂不可用" : "有测评或练习记录的知识点" }}</small></article>
+          <article><span>课程知识点</span><strong><CountUp :value="knowledgeError ? '—' : knowledge.length" /></strong><small>{{ knowledgeError ? "课程索引未载入" : "本课程覆盖的知识点" }}</small></article>
+          <article><span>实践活动</span><strong><CountUp :value="activitiesError ? '—' : activities.length" /></strong><small>{{ activitiesError ? "练习目录未载入" : "练习与综合项目" }}</small></article>
         </section>
         <section ref="knowledgeMapSection" class="panel knowledge-map-target">
           <header><div><h2>知识路线</h2></div><p>按前置关系分阶段学习，选择知识点可查看讲解与练习。</p></header>
           <div class="knowledge-map-summary">
-            <article><strong>{{ courseLoadError ? "—" : knowledgeChapterCount }}</strong><span>学习阶段</span></article>
-            <article><strong>{{ courseLoadError ? "—" : knowledge.length }}</strong><span>核心节点</span></article>
-            <article><strong>{{ courseLoadError ? "—" : knowledgeSubskillCount }}</strong><span>细分技能</span></article>
-            <article><strong>{{ courseLoadError ? "—" : knowledgePrerequisiteCount }}</strong><span>前置关系</span></article>
+            <article><strong>{{ knowledgeError ? "—" : knowledgeChapterCount }}</strong><span>学习阶段</span></article>
+            <article><strong>{{ knowledgeError ? "—" : knowledge.length }}</strong><span>核心节点</span></article>
+            <article><strong>{{ knowledgeError ? "—" : knowledgeSubskillCount }}</strong><span>细分技能</span></article>
+            <article><strong>{{ knowledgeError ? "—" : knowledgePrerequisiteCount }}</strong><span>前置关系</span></article>
           </div>
-          <div class="knowledge-toolbar"><label><span>⌕</span><input v-model="knowledgeQuery" :disabled="Boolean(courseLoadError)" placeholder="搜索知识点或技能" aria-label="搜索知识节点或细分技能" /></label><small>{{ courseLoadError ? "课程索引未载入" : `显示 ${filteredKnowledge.length} / ${knowledge.length} 个核心节点` }}</small></div>
+          <div class="knowledge-toolbar"><label><span>⌕</span><input v-model="knowledgeQuery" :disabled="Boolean(knowledgeError)" placeholder="搜索知识点或技能" aria-label="搜索知识节点或细分技能" /></label><small>{{ knowledgeError ? "课程索引未载入" : `显示 ${filteredKnowledge.length} / ${knowledge.length} 个核心节点` }}</small></div>
           <div class="knowledge-legend" aria-label="知识节点状态说明">
             <span data-state="mastered">已掌握</span><span data-state="learning">学习中</span><span data-state="recommended">推荐下一步</span><span data-state="ready">可以开始</span><span data-state="locked">建议先学前置</span><span data-state="unassessed">等待评估</span>
           </div>
@@ -1292,7 +1243,7 @@ onBeforeUnmount(() => {
                 <em>{{ chapter.order }}</em>
                 <div><small>阶段 {{ chapter.order }} · {{ chapter.subskills }} 项细分技能</small><h3>{{ chapter.title }}</h3><p>{{ chapter.description }}</p></div>
                 <aside class="chapter-progress">
-                  <span v-if="learningLoadError">进度暂不可用</span>
+                  <span v-if="profileError">进度暂不可用</span>
                   <template v-else>
                     <strong>{{ chapter.mastered }} / {{ chapter.total }}</strong><span>已掌握</span>
                     <progress :value="chapter.mastered" :max="chapter.total" :aria-label="chapter.title + '掌握进度'" :aria-valuetext="`已掌握 ${chapter.mastered} 个，共 ${chapter.total} 个知识点`"></progress>
@@ -1311,7 +1262,7 @@ onBeforeUnmount(() => {
               </div>
             </section>
           </div>
-          <div v-if="!filteredKnowledge.length" class="empty compact">{{ courseLoadError ? "课程索引尚未载入；启动本地 API 后即可浏览完整知识路线。" : "没有匹配的知识点，请尝试其他关键词。" }}</div>
+          <div v-if="!filteredKnowledge.length" class="empty compact">{{ knowledgeError ? "课程索引尚未载入；启动本地 API 后即可浏览完整知识路线。" : "没有匹配的知识点，请尝试其他关键词。" }}</div>
            <section v-if="selectedKnowledge" ref="knowledgeDetailSection" class="lesson-detail" :aria-busy="selectedKnowledgeLoading" v-motion.change="selectedKnowledge.id">
              <header><div><span>{{ difficulty(selectedKnowledge.difficulty) }}</span><h3>{{ selectedKnowledge.title }}</h3></div><button @click="closeKnowledgePoint">关闭</button></header>
             <p>{{ selectedKnowledge.lesson.summary }}</p>
@@ -1329,18 +1280,21 @@ onBeforeUnmount(() => {
         <section v-if="hasLearningEvidence(profile)" class="split-layout">
           <div class="panel path-panel" v-reveal><header><div><h2>个性化学习路径</h2></div><p>由掌握度和前置关系驱动，不由模型自由编造。</p></header>
             <div v-if="stages.length" class="stage-list"><article v-for="(stage, index) in stages" :key="stage.stage"><em>{{ index + 1 }}</em><div><small>{{ stage.stage }}</small><h3>{{ stage.objective }}</h3><p>{{ stage.reason }}</p><b>涵盖 {{ stage.knowledge_point_ids.length }} 个知识点</b></div></article></div>
-            <div v-else class="empty">当前路径来自实时下一任务推荐；重新建立能力基线可生成三阶段计划。</div>
+            <div v-else class="empty" role="status">
+              {{ planLoading ? "正在更新学习路径…" : planError || "当前暂无分阶段计划。" }}
+              <button v-if="planError" class="secondary" @click="workspace.refreshPlan">重新规划</button>
+            </div>
           </div>
-          <aside class="next-card" data-spotlight><span>{{ activityType(next?.activity_type ?? "concept") }}</span><h2>{{ nextTitle }}</h2><p>{{ nextReason }}</p><button v-if="next" v-ripple @click="openNextActivity">进入学习活动</button></aside>
+          <aside v-if="next" class="next-card" data-spotlight><span>{{ activityType(next?.activity_type ?? "concept") }}</span><h2>{{ nextTitle }}</h2><p>{{ nextReason }}</p><button v-if="next" v-ripple @click="openNextActivity">进入学习活动</button></aside>
         </section>
-        <section v-else class="panel empty">请先在课程概览完成快速能力基线。</section>
+        <section v-else-if="!profileError" class="panel empty">完成能力测评后即可查看个性化路径。<button class="primary" @click="startBaseline">前往测评</button></section>
       </template>
 
       <template v-else-if="tab === 'tutor'">
         <section class="tutor-layout">
           <div class="panel tutor" v-reveal><header><div><h2>有依据的课程辅导</h2></div><p>回答必须来自已审核课程资料；依据不足时明确拒答。</p></header>
-            <div class="chat"><article><b>课程辅导智能体</b><p>可以询问当前课程的概念、边界、调试思路或算法前提。</p></article><article v-if="qa" v-motion.change="qa" :data-status="qa.status"><b>{{ qaFeedbackLabel(qa) }}</b><SafeMarkdown :source="qa.answer || '当前资料不足以支持这个问题，我不会编造答案。'" /><div v-if="qa.citations.length" class="qa-sources"><span>{{ qa.citations[0]?.source_type === "online" ? "本回答依据 Python 官方文档（课程库待收录）" : `本回答依据 ${qa.citations.length} 条已审核课程资料` }}</span></div><ol class="trace"><li v-for="step in qa.trace" :key="`${step.component}-${step.status}`" :data-status="step.status"><b>{{ TRACE_LABELS[step.component] ?? step.component }}</b><span>{{ step.detail }}</span></li></ol></article></div>
-            <div class="composer"><textarea v-model="question" rows="3" maxlength="1000" aria-label="向课程辅导提问"></textarea><button class="primary" :disabled="qaLoading" @click="ask">{{ qaLoading ? "检索中…" : "发送问题" }}</button></div>
+            <div class="chat"><article><b>课程辅导智能体</b><p>可以询问当前课程的概念、边界、调试思路或算法前提。</p></article><article v-if="sentQuestion"><b>你的问题</b><p>{{ sentQuestion }}</p></article><article v-if="qa" v-motion.change="qa" :data-status="qa.status"><b>{{ qaFeedbackLabel(qa) }}</b><SafeMarkdown :source="qa.answer || '当前资料不足以支持这个问题，我不会编造答案。'" /><AnswerSources :citations="qa.citations" /><ol class="trace"><li v-for="step in qa.trace" :key="`${step.component}-${step.status}`" :data-status="step.status"><b>{{ TRACE_LABELS[step.component] ?? step.component }}</b><span>{{ step.detail }}</span></li></ol></article></div>
+            <div class="composer"><textarea v-model="question" rows="3" maxlength="1000" placeholder="输入当前课程的问题…" aria-label="向课程辅导提问"></textarea><button class="primary" :disabled="qaLoading || question.trim().length < 2" @click="ask">{{ qaLoading ? "检索中…" : "发送问题" }}</button></div>
           </div>
             <aside class="agent-stack"><div class="agent-title"><b>智能体协作状态</b></div><article><em>01</em><div><strong>学情规划智能体</strong><p>选择合法的下一活动</p></div><i>待命</i></article><article :class="{ active: qaLoading }"><em>02</em><div><strong>课程辅导智能体</strong><p>根据课程资料组织讲解</p></div><i>{{ qaLoading ? "检索与回答中" : qa ? "已返回" : "待命" }}</i></article><article><em>03</em><div><strong>质量监督智能体</strong><p>检查引用、安全与事实</p></div><i>{{ qaLoading ? "等待回答" : qa ? qaFeedbackLabel(qa) : "待命" }}</i></article></aside>
         </section>
@@ -1349,31 +1303,31 @@ onBeforeUnmount(() => {
       <template v-else-if="tab === 'projects'">
         <section v-if="activity?.type !== 'project'" class="project-center-hero">
           <div><span>{{ selectedCourse?.title ?? "课程" }} · 项目实战</span><h2>项目工作台</h2><p>阶段项目对应刚完成的课程能力，综合项目把算法、文件处理与程序可靠性放进脱敏财经场景。核心考核始终是计算机能力。</p></div>
-          <aside><strong>{{ courseLoadError ? "—" : projectActivities.length }}</strong><span>{{ courseLoadError ? "项目索引未连接" : "个可浏览项目" }}</span><small>{{ courseLoadError ? "启动本地 API 后重新载入" : `${savedProjects.length} 个已加入“我的项目”` }}</small></aside>
+          <aside><strong>{{ activitiesError ? "—" : projectActivities.length }}</strong><span>{{ activitiesError ? "项目索引未连接" : "个可浏览项目" }}</span><small>{{ activitiesError ? "启动本地 API 后重新载入" : `${savedProjects.length} 个已加入“我的项目”` }}</small></aside>
         </section>
 
-        <section v-if="courseLoadError" class="panel service-state" role="alert">
-          <span>COURSE SERVICE OFFLINE</span><h2>项目目录暂未载入</h2><p>{{ courseLoadError }}</p><button class="secondary" @click="loadCourse(courseId)">重新载入课程</button>
+        <section v-if="activitiesError" class="panel service-state" role="alert">
+          <h2>项目目录暂未载入</h2><p>请在页面上方重试同步。</p>
         </section>
 
-        <section v-if="!courseLoadError && activity?.type !== 'project'" class="project-shelf" v-reveal>
+        <section v-if="!activitiesError && activity?.type !== 'project'" class="project-shelf" v-reveal>
           <header><div><span>01</span><h3>阶段项目</h3><p>在关键阶段结束后进行一次稳定、可重复的综合验证。</p></div></header>
           <div><article v-for="item in stageProjects" :key="item.id" :data-ready="projectReadiness(item).ready" data-spotlight><header><span>{{ projectReadiness(item).ready ? '已解锁' : '可预览' }}</span><small>{{ projectReadiness(item).completed }}/{{ projectReadiness(item).total }} 项前置能力</small></header><h4>{{ item.title }}</h4><footer><small>{{ item.estimated_minutes }} 分钟 · {{ difficulty(item.difficulty) }}</small><button @click="openActivity(item.id, 'projects')">{{ projectReadiness(item).ready ? '开始项目' : '查看要求' }} →</button></footer></article></div>
           <p v-if="!stageProjects.length" class="empty compact">本课程暂无阶段项目，可继续下方综合项目。</p>
         </section>
 
-        <section v-if="!courseLoadError && activity?.type !== 'project'" class="project-shelf comprehensive">
+        <section v-if="!activitiesError && activity?.type !== 'project'" class="project-shelf comprehensive">
           <header><div><span>02</span><h3>综合项目</h3><p>财经内容只提供应用语境，练习聚焦程序设计、算法与测试。</p></div></header>
           <div><article v-for="item in comprehensiveProjects" :key="item.id" :data-ready="projectReadiness(item).ready" data-spotlight><header><span>脱敏合成场景</span><small>{{ projectReadiness(item).completed }}/{{ projectReadiness(item).total }} 项前置能力</small></header><h4>{{ item.title }}</h4><footer><small>{{ item.estimated_minutes }} 分钟 · {{ difficulty(item.difficulty) }}</small><button @click="openActivity(item.id, 'projects')">查看项目 →</button></footer></article></div>
         </section>
 
-        <section v-if="!courseLoadError && activity?.type !== 'project'" class="project-shelf mine">
+        <section v-if="!activitiesError && activity?.type !== 'project'" class="project-shelf mine">
           <header><div><span>03</span><h3>我的项目</h3><p>草稿、仓库地址和测试记录保存在当前浏览器中，提交后写入学习证据。</p></div></header>
           <div v-if="savedProjects.length"><article v-for="item in savedProjects" :key="item.id"><header><span>已有本地进度</span><small>自动保存</small></header><h4>{{ item.title }}</h4><p>继续完善实现说明、代码链接与测试证据。</p><footer><small>本地草稿</small><button @click="openActivity(item.id, 'projects')">继续项目 →</button></footer></article></div>
           <p v-else class="empty compact">打开任一项目后，它会自动出现在这里。</p>
         </section>
 
-        <section v-if="!courseLoadError && activity?.type === 'project'" class="project-workspace panel" :aria-busy="activityLoading" :inert="activityLoading || submitting || projectSubmitting || projectGenerating">
+        <section v-if="!activitiesError && activity?.type === 'project'" class="project-workspace panel" :aria-busy="activityLoading" :inert="activityLoading || submitting || projectSubmitting || projectGenerating">
           <header class="activity-title"><div><span>{{ activity.id.startsWith('PY-PROJ-STAGE-') ? '阶段项目' : '综合项目' }}</span><h2>{{ activity.title }}</h2></div><button class="secondary" :disabled="projectSubmitting || projectGenerating" @click="closeProjectWorkspace">收起工作区</button></header>
           <p class="prompt">{{ activity.summary }}</p>
           <ProjectStudio :key="activity.id" :project="activity" :activities="activities" :checks="projectChecks"
@@ -1382,10 +1336,10 @@ onBeforeUnmount(() => {
               <div class="project-brief"><section><b>你要完成</b><ol><li v-for="item in activity.requirements" :key="item">{{ item }}</li></ol></section><section><b>提交成果</b><ul><li v-for="item in activity.deliverables" :key="item">{{ item }}</li></ul></section></div>
               <section class="project-objectives"><div><b>计算机能力目标</b><span v-for="item in activity.computer_science_objectives" :key="item">{{ item }}</span></div><div v-if="activity.business_context_objectives.length"><b>场景理解目标</b><span v-for="item in activity.business_context_objectives" :key="item">{{ item }}</span></div></section>
               <section v-if="scenario" class="scenario-card" :data-mode="scenario.mode"><header><div><span>固定合成场景</span><strong>不包含真实个人或业务数据</strong></div><b>隐私安全</b></header><p>{{ scenario.context }}</p><ul><li v-for="item in scenario.constraints" :key="item">{{ item }}</li></ul><footer><span>来源已登记于课程资料库</span><small>{{ scenario.notice }}</small></footer></section>
-              <section v-if="activity.scenario_scope === 'post_course_finance_practice'" class="project-generator"><header><div><h3>让智能体按当前能力生成项目变体</h3></div><b>不发送身份信息</b></header><label>你希望重点提升什么？<textarea v-model="projectGoal" :disabled="activityLoading || projectGenerating" rows="3" maxlength="500" aria-label="项目变体重点提升目标"></textarea></label><button class="primary" :disabled="projectGenerating" @click="generatePersonalizedProject">{{ projectGenerating ? '生成中…' : '生成我的项目变体' }}</button><article v-if="generatedProject"><header><div><small>{{ generatedProject.degraded ? '固定安全版本' : `${generatedProject.provider} · ${generatedProject.model}` }}</small><h3>{{ generatedProject.title }}</h3></div><b>{{ generatedProject.degraded ? "固定课程任务" : "AI 生成内容" }}</b></header><p>{{ generatedProject.scenario_context }}</p><div class="generated-columns"><section><strong>任务</strong><ol><li v-for="item in generatedProject.tasks" :key="item">{{ item }}</li></ol></section><section><strong>约束</strong><ul><li v-for="item in generatedProject.constraints" :key="item">{{ item }}</li></ul></section></div></article></section>
+              <section v-if="activity.scenario_scope === 'post_course_finance_practice'" class="project-generator"><header><div><h3>让智能体按当前能力生成项目变体</h3></div><b>不发送身份信息</b></header><label>你希望重点提升什么？<textarea v-model="projectGoal" :disabled="activityLoading || projectGenerating" rows="3" maxlength="500" aria-label="项目变体重点提升目标"></textarea></label><button class="primary" :disabled="projectGenerating" @click="generatePersonalizedProject">{{ projectGenerating ? '生成中…' : '生成我的项目变体' }}</button><article v-if="generatedProject"><header><div><small>{{ generatedProject.degraded ? '固定安全版本' : `${generatedProject.provider} · ${generatedProject.model}` }}</small><h3>{{ generatedProject.title }}</h3></div><b>{{ generatedProject.degraded ? "固定课程任务" : "AI 生成内容" }}</b></header><p>{{ generatedProject.scenario_context }}</p><div class="generated-columns"><section><strong>任务</strong><ol><li v-for="item in generatedProject.tasks" :key="item">{{ item }}</li></ol></section><section><strong>约束</strong><ul><li v-for="item in generatedProject.constraints" :key="item">{{ item }}</li></ul></section></div><div class="dataset-preview"><strong>固定合成数据 · {{ generatedProject.dataset.filename }}</strong><div><table><thead><tr><th v-for="column in generatedProject.dataset.columns" :key="column">{{ column }}</th></tr></thead><tbody><tr v-for="(row, index) in generatedProject.dataset.rows" :key="index"><td v-for="column in generatedProject.dataset.columns" :key="column">{{ row[column] ?? "—" }}</td></tr></tbody></table></div><small>SHA-256：{{ generatedProject.dataset.sha256 }}</small></div><footer><span>来源已登记于课程资料库</span><small>{{ generatedProject.ai_generated_notice }}</small></footer></article></section>
             </template>
             <template #submit>
-              <section class="project-submit"><label>实现与验证说明<textarea v-model="projectSummary" :disabled="activityLoading || projectSubmitting" rows="6" maxlength="4000" placeholder="说明模块设计、关键算法、异常处理和测试结果（至少 30 字）"></textarea></label><label>代码仓库或制品链接（可选）<input v-model="projectRepository" :disabled="activityLoading || projectSubmitting" maxlength="1000" placeholder="https://gitee.com/..." /></label><label>测试证据（每行一条）<textarea v-model="projectTests" :disabled="activityLoading || projectSubmitting" rows="4" placeholder="pytest: 12 passed&#10;边界输入：空文件返回明确错误"></textarea></label><div class="project-save-note">草稿自动保存到“我的项目”</div><button class="primary" :disabled="projectSubmitting" @click="submitProject">{{ projectSubmitting ? "记录中…" : "记录项目证据" }}</button></section>
+              <section class="project-submit"><label>实现与验证说明<textarea v-model="projectSummary" :disabled="activityLoading || projectSubmitting" rows="6" maxlength="4000" placeholder="说明模块设计、关键算法、异常处理和测试结果（至少 30 字）"></textarea></label><label>代码仓库或制品链接（可选）<input v-model="projectRepository" :disabled="activityLoading || projectSubmitting" maxlength="1000" placeholder="https://gitee.com/..." /></label><label>测试证据（每行一条）<textarea v-model="projectTests" :disabled="activityLoading || projectSubmitting" rows="4" placeholder="pytest: 12 passed&#10;边界输入：空文件返回明确错误"></textarea></label><div class="project-save-note">草稿自动保存到“我的项目”</div><button v-if="!profile" class="primary" :disabled="Boolean(profileError)" @click="startBaseline">{{ profileError ? '学情暂不可用' : '先完成测评再提交' }}</button><button v-else class="primary" :disabled="projectSubmitting" @click="submitProject">{{ projectSubmitting ? "记录中…" : "记录项目证据" }}</button></section>
               <div v-if="projectSubmission" v-motion="projectSubmission" class="verification" data-pass="true"><strong>项目证据已记录</strong><p>{{ projectSubmission.feedback }}</p><ul><li v-for="item in projectSubmission.evidence_checklist" :key="item.item"><b>{{ item.present ? '✓' : '!' }} {{ item.item }}</b> — {{ item.detail }}</li></ul></div>
             </template>
           </ProjectStudio>
@@ -1393,12 +1347,12 @@ onBeforeUnmount(() => {
       </template>
 
       <template v-else-if="tab === 'practice'">
-        <section v-if="courseLoadError" class="panel service-state" role="alert">
-          <span>PRACTICE SERVICE OFFLINE</span><h2>练习目录暂未载入</h2><p>{{ courseLoadError }}</p><button class="secondary" @click="loadCourse(courseId)">重新载入课程</button>
+        <section v-if="activitiesError" class="panel service-state" role="alert">
+          <h2>练习目录暂未载入</h2><p>请在页面上方重试同步。</p>
         </section>
-        <section v-if="!courseLoadError && courseId === 'python'" class="panel adaptive-lab" v-reveal>
+        <section v-if="!activitiesError && courseId === 'python'" class="panel adaptive-lab" v-reveal>
           <header><div><h2>个性化 Python 编程挑战</h2></div><p>根据真实测评与代码证据选择薄弱点；题目变式由规则生成，答案由隐藏测试判定。</p></header>
-          <div v-if="!hasLearningEvidence(profile)" class="adaptive-empty"><strong>先完成能力诊断</strong><span>建立初始画像后，系统才能选择你的薄弱知识点。</span><button class="primary" @click="tab = 'overview'">前往诊断</button></div>
+          <div v-if="!hasLearningEvidence(profile)" class="adaptive-empty"><strong>先完成能力诊断</strong><span>建立初始画像后，系统才能选择你的薄弱知识点。</span><button class="primary" @click="startBaseline">前往诊断</button></div>
           <div v-else-if="!adaptiveProblem" class="adaptive-empty"><strong>准备生成第一道个性化题目</strong><span>系统优先选择掌握度最低且已有可靠题型的知识点。</span><button class="primary" :disabled="adaptiveLoading" @click="generateAdaptiveProblem()">{{ adaptiveLoading ? "生成中…" : "生成我的新题" }}</button></div>
           <template v-else>
             <div class="adaptive-heading"><div><span v-for="concept in adaptiveProblem.concept_ids" :key="concept">{{ conceptTitle(concept) }}</span><h3>{{ adaptiveProblem.title }}</h3></div><b>{{ difficulty(adaptiveProblem.difficulty) }}</b></div>
@@ -1409,11 +1363,11 @@ onBeforeUnmount(() => {
             <div v-if="adaptiveSubmission" v-motion="adaptiveSubmission" class="verification" :data-pass="adaptiveSubmission.verification.accepted"><small v-if="adaptiveSubmittedSource !== adaptiveCode">上次提交 · 当前草稿待验证</small><strong>{{ verificationUnavailable(adaptiveSubmission) ? "验证服务暂不可用" : adaptiveSubmission.verification.accepted ? "挑战通过，画像已更新" : "尚未通过隐藏测试" }}</strong><p>{{ adaptiveSubmission.feedback }}</p><small v-if="!verificationUnavailable(adaptiveSubmission)">通过 {{ adaptiveSubmission.verification.passed_tests }} / {{ adaptiveSubmission.verification.total_tests }} 个测试</small><button v-if="adaptiveSubmission.verification.accepted" class="primary" @click="generateAdaptiveProblem(true)">进入下一道变式题</button></div>
           </template>
         </section>
-        <section v-if="!courseLoadError" class="practice-compass panel">
+        <section v-if="!activitiesError" class="practice-compass panel">
           <div v-if="lastActivity" class="continue-card" data-spotlight><span>继续上次</span><div><b>{{ lastActivity.title }}</b><small>{{ lastActivity.estimated_minutes }} 分钟 · {{ activityType(lastActivity.type) }}</small></div><button class="primary" v-ripple @click="openActivity(lastActivity.id)">继续作答 <b>→</b></button></div>
           <div class="recommend-strip"><header><span>按当前画像推荐</span><small>优先薄弱知识、下一任务与适合难度</small></header><button v-for="(item, index) in recommendedActivities" :key="item.id" @click="openActivity(item.id)"><em>0{{ index + 1 }}</em><span><b>{{ item.title }}</b><small>{{ item.concept_ids.slice(0, 2).map(conceptTitle).join(' · ') }} · {{ item.estimated_minutes }} 分钟</small></span></button></div>
         </section>
-        <section v-if="!courseLoadError" class="practice-layout">
+        <section v-if="!activitiesError" class="practice-layout">
           <aside class="panel activity-list" v-reveal>
             <header><div><h2>练习工坊</h2><p>搜索题目，或按推荐顺序继续</p></div><small>{{ filteredActivities.length }} 项</small></header>
             <label class="activity-search"><span>⌕</span><input v-model="activityQuery" type="search" placeholder="搜索题目名称或知识点" aria-label="搜索练习" /><button v-if="activityQuery" aria-label="清空搜索" @click="activityQuery = ''">×</button></label>
@@ -1421,34 +1375,38 @@ onBeforeUnmount(() => {
             <div class="activity-filters"><button v-for="item in ([['all','全部'],['homework','课后'],['code','编程'],['debug','排错']] as const)" :key="item[0]" :class="{ active: activityFilter === item[0] }" :aria-pressed="activityFilter === item[0]" @click="activityFilter = item[0]">{{ item[1] }}</button></div>
             <div class="activity-scroll"><button v-for="item in filteredActivities" :key="item.id" :class="{ active: activity?.id === item.id }" @click="openActivity(item.id)"><span>{{ item.learning_stage === 'after_class' ? '课后练习' : activityType(item.type) }}</span><strong>{{ item.title }}</strong><small>{{ item.estimated_minutes }} 分钟</small></button><p v-if="!filteredActivities.length" class="empty compact">没有找到匹配练习，试试更短的关键词或清空筛选。</p></div>
           </aside>
-          <div class="panel activity-workspace" :aria-busy="activityLoading" :inert="activityLoading || submitting || projectSubmitting || projectGenerating"><template v-if="activity"><button v-if="originProject" class="secondary" @click="openActivity(originProject.id, 'projects')">← 返回项目验证 · {{ originProject.title }}</button><div class="activity-title"><div><span>{{ activityType(activity.type) }}</span><h2>{{ activity.title }}</h2></div><b>{{ difficulty(activity.difficulty) }}</b></div><p class="prompt">{{ activity.prompt || activity.summary }}</p>
+          <div class="panel activity-workspace" :aria-busy="activityLoading" :inert="activityLoading || submitting || projectSubmitting || projectGenerating"><template v-if="activity && activity.type !== 'project'"><button v-if="originProject" class="secondary" @click="openActivity(originProject.id, 'projects')">← 返回项目验证 · {{ originProject.title }}</button><div class="activity-title"><div><span>{{ activityType(activity.type) }}</span><h2>{{ activity.title }}</h2></div><b>{{ difficulty(activity.difficulty) }}</b></div><p class="prompt">{{ activity.prompt || activity.summary }}</p>
             <section v-if="activity.learning_stage === 'after_class'" class="beginner-task-brief"><header><div><small>本节知识 → 课后迁移</small><h3>先读懂任务，再开始写代码</h3></div><b>中文初学者版</b></header><div class="task-io"><article><span>输入是什么</span><p>{{ activity.input_format }}</p></article><article><span>需要输出</span><p>{{ activity.output_format }}</p></article></div><div v-if="activity.public_examples.length" class="task-examples"><b>先看一个公开样例</b><article v-for="(example, index) in activity.public_examples" :key="index"><div><code>输入\n{{ example.input }}</code><code>输出\n{{ example.expected_output }}</code></div><p>{{ example.explanation }}</p></article></div><ul class="task-constraints"><li v-for="item in activity.constraints" :key="item">{{ item }}</li></ul></section>
-            <section v-if="scenario" class="scenario-card" :data-mode="scenario.mode"><header><div><span>固定合成场景</span><strong>经管背景只服务课程综合实践</strong></div><b>隐私安全</b></header><p>{{ scenario.context }}</p><ul><li v-for="item in scenario.constraints" :key="item">{{ item }}</li></ul><footer><span>来源已登记于课程资料库</span><small>{{ scenario.notice }}</small></footer></section>
-            <section v-if="activity.type === 'project'" class="project-generator"><header><div><h3>按当前能力生成综合项目</h3></div><b>不发送身份信息</b></header><label>你希望重点提升什么？<textarea v-model="projectGoal" :disabled="activityLoading || projectGenerating" rows="3" maxlength="500" aria-label="综合项目重点提升目标"></textarea></label><button class="primary" :disabled="projectGenerating" @click="generatePersonalizedProject">{{ projectGenerating ? "生成中…" : "生成我的项目" }}</button>
-              <article v-if="generatedProject"><header><div><small>{{ generatedProject.degraded ? "固定安全版本" : `${generatedProject.provider} · ${generatedProject.model}` }}</small><h3>{{ generatedProject.title }}</h3></div><b>AI生成内容</b></header><p>{{ generatedProject.scenario_context }}</p><div class="generated-columns"><section><strong>任务</strong><ol><li v-for="item in generatedProject.tasks" :key="item">{{ item }}</li></ol></section><section><strong>约束</strong><ul><li v-for="item in generatedProject.constraints" :key="item">{{ item }}</li></ul></section></div><div class="dataset-preview"><strong>固定合成数据 · {{ generatedProject.dataset.filename }}</strong><div><table><thead><tr><th v-for="column in generatedProject.dataset.columns" :key="column">{{ column }}</th></tr></thead><tbody><tr v-for="(row, index) in generatedProject.dataset.rows" :key="index"><td v-for="column in generatedProject.dataset.columns" :key="column">{{ row[column] ?? "—" }}</td></tr></tbody></table></div><small>SHA-256：{{ generatedProject.dataset.sha256 }}</small></div><footer><span>来源已登记于课程资料库</span><small>{{ generatedProject.ai_generated_notice }}</small></footer></article>
-            </section>
-            <section v-if="activity.type === 'project'" class="project-objectives"><div><b>计算机能力目标</b><span v-for="item in activity.computer_science_objectives" :key="item">{{ item }}</span></div><div v-if="activity.business_context_objectives.length"><b>场景理解目标</b><span v-for="item in activity.business_context_objectives" :key="item">{{ item }}</span></div></section>
             <div v-if="activity.evaluation.options" class="options"><label v-for="option in activity.evaluation.options" :key="option.id" :class="{ selected: answer === option.id }"><input v-model="answer" :disabled="submitting || activityLoading" type="radio" :value="option.id" /><b>{{ option.id }}</b><span>{{ option.text }}</span></label></div>
             <div v-else-if="activity.type === 'code' || activity.type === 'debug'" class="editor"><header><i></i><i></i><i></i><b>{{ activity.evaluation.runtime?.language }} · 隔离运行环境</b></header><textarea v-model="code" :disabled="submitting || activityLoading" spellcheck="false" aria-label="练习代码答案"></textarea></div>
+            <textarea v-else v-model="answer" :disabled="submitting || activityLoading" class="answer-box" rows="7" placeholder="输入你的回答…" aria-label="练习回答"></textarea>
             <section v-if="activity.learning_stage === 'after_class' && activity.scaffolding.length" class="local-scaffolding"><header><div><b>卡住时再看提示</b><span>提示逐级展开，不直接给完整答案</span></div><button @click="revealNextScaffold" :disabled="practiceScaffoldLevel >= activity.scaffolding.length">{{ practiceScaffoldLevel ? '再看一步' : '看第一步' }}</button></header><ol v-if="practiceScaffoldLevel"><li v-for="(step, index) in activity.scaffolding.slice(0, practiceScaffoldLevel)" :key="step"><em>{{ index + 1 }}</em><span>{{ step }}</span></li></ol></section>
-            <section v-else-if="activity.type === 'project'" class="project-submit"><label>实现与验证说明<textarea v-model="projectSummary" :disabled="activityLoading || projectSubmitting" rows="6" maxlength="4000" placeholder="说明模块设计、关键算法、异常处理和测试结果（至少 30 字）"></textarea></label><label>代码仓库或制品链接（可选）<input v-model="projectRepository" :disabled="activityLoading || projectSubmitting" maxlength="1000" placeholder="https://gitee.com/..." /></label><label>测试证据（每行一条）<textarea v-model="projectTests" :disabled="activityLoading || projectSubmitting" rows="4" placeholder="pytest: 12 passed&#10;边界输入：空文件返回明确错误"></textarea></label><button class="primary" :disabled="projectSubmitting" @click="submitProject">{{ projectSubmitting ? "记录中…" : "记录项目证据" }}</button></section>
-            <textarea v-else v-model="answer" :disabled="submitting || activityLoading" class="answer-box" rows="7" placeholder="输入你的回答…" aria-label="练习回答"></textarea><button v-if="activity.type !== 'project'" class="primary" :disabled="submitting" @click="submit">{{ submitting ? "验证中…" : "提交并验证" }}</button>
+            <button v-if="!profile" class="primary" :disabled="Boolean(profileError)" @click="startBaseline">{{ profileError ? '学情暂不可用' : '先完成测评再提交' }}</button>
+            <button v-else class="primary" :disabled="writing || submitting" @click="submit">{{ submitting ? "验证中…" : "提交并验证" }}</button>
             <section class="hint-box"><button :disabled="hintLoading || activityLoading || hint?.level === 3" @click="requestHint">{{ hintLoading ? "正在生成提示…" : hint?.level === 3 ? "已展示全部提示" : hint ? `继续提示（${hintLevel}/3）` : "获取分层提示" }}</button><p v-if="hint"><b>第 {{ hint.level }} 层提示</b>{{ hint.hint }}</p></section>
-            <div v-if="submission" v-motion="submission" class="verification" :data-pass="submission.verification?.accepted ?? false"><small v-if="submission.submittedSource !== undefined && submission.submittedSource !== code">上次提交 · 当前草稿待验证</small><strong>{{ verificationUnavailable(submission) ? "验证服务暂不可用" : submission.verification?.accepted ? "验证通过" : "反馈已生成" }}</strong><p>{{ submission.feedback }}</p><small v-if="submission.verification && !verificationUnavailable(submission)">通过 {{ submission.verification.passed_tests }} / {{ submission.verification.total_tests }} 个测试</small></div>
+            <div v-if="submission" v-motion="submission" class="verification"
+              :data-pass="verificationUnavailable(submission) ? undefined : submission.verification?.accepted">
+              <small v-if="submission.submittedSource !== undefined && submission.submittedSource !== code">上次提交 · 当前草稿待验证</small>
+              <strong>{{ verificationUnavailable(submission) ? "验证服务暂不可用" : submission.verification?.accepted ? "验证通过" : "反馈已生成" }}</strong>
+              <p>{{ submission.feedback }}</p>
+              <small v-if="submission.verification && !verificationUnavailable(submission)">
+                通过 {{ submission.verification.passed_tests }} / {{ submission.verification.total_tests }} 个测试
+              </small>
+            </div>
             <section v-if="submission && activity.reflection_prompt" class="practice-reflection"><b>提交后复盘</b><p>{{ activity.reflection_prompt }}</p><span>先用一句话说明本次错误或通过的关键原因，再进入下一题。</span></section>
-            <div v-if="projectSubmission" v-motion="projectSubmission" class="verification" data-pass="true"><strong>项目证据已记录</strong><p>{{ projectSubmission.feedback }}</p><ul><li v-for="item in projectSubmission.evidence_checklist" :key="item.item"><b>{{ item.present ? "✓" : "!" }} {{ item.item }}</b> — {{ item.detail }}</li></ul></div>
           </template><div v-else class="empty">从左侧选择一道练习，或按照学习路径进入推荐活动。</div></div>
         </section>
       </template>
 
       <template v-else-if="tab === 'assessment'">
         <div class="assessment-page-heading"><p>专注完成当前课程的能力测评，题目一次显示一道。</p><button class="secondary" @click="openOverview">返回学习总览</button></div>
+        <p v-if="diagnosticError && diagnostic" role="alert">{{ diagnosticError }}</p>
         <DiagnosticAssessment
           v-if="diagnostic"
           :quiz="diagnostic"
           :answers="diagnosticAnswers"
           :question-index="diagnosticQuestionIndex"
-          :busy="diagnosticSubmitting || diagnosticLoading"
+          :busy="writing || diagnosticLoading"
           :result="diagnosticResult"
           @answer="(id, option) => diagnosticAnswers[id] = option"
           @update:question-index="diagnosticQuestionIndex = $event"
@@ -1457,20 +1415,20 @@ onBeforeUnmount(() => {
           @retake="loadDiagnostic('reassessment')"
           @path="openPath"
         />
-        <section v-else class="panel assessment-unavailable" role="status"><h2>{{ diagnosticLoading ? '正在准备摸底题目…' : '暂时没能载入摸底题目' }}</h2><p v-if="!diagnosticLoading">请稍后重试，未作答的内容不会计入学习结果。</p><button class="secondary" :disabled="diagnosticLoading" @click="loadDiagnostic(hasLearningEvidence(profile) ? 'reassessment' : 'initial')">重新载入题目</button></section>
+        <section v-else class="panel assessment-unavailable" role="status"><h2>{{ diagnosticLoading ? '正在准备摸底题目…' : '暂时没能载入摸底题目' }}</h2><p v-if="!diagnosticLoading">{{ diagnosticError }} 未作答的内容不会计入学习结果。</p><button class="secondary" :disabled="diagnosticLoading" @click="loadDiagnostic()">重新载入题目</button></section>
       </template>
 
       <template v-else>
         <PythonFirstLesson
           v-if="courseId === 'python'"
-          ref="activeClassroom"
+          :profile="profile"
+          :profile-error="profileError"
           :key="studentId"
           :student-id="studentId"
           :generic-mode="genericMode"
           :theme="currentPalette"
           @toggle-theme="toggleTheme"
-          @profile-updated="onProfileResolved"
-          @profile-resolved="onProfileResolved"
+          :actions="classroomActions"
           @open-knowledge-map="openKnowledgeMap"
           @request-generic-mode="requestGenericMode('classroom')"
           @request-assessment="goToAssessment"
@@ -1483,8 +1441,9 @@ onBeforeUnmount(() => {
           :course-id="courseId"
           :student-id="studentId"
           :points="knowledge"
+          :activities="activities"
           :profile="profile"
-          @profile-updated="onProfileResolved"
+          :actions="classroomActions"
           @open-projects="openProjects"
           @open-assessment="goToAssessment"
         />

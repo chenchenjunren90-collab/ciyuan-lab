@@ -1,8 +1,9 @@
 <script setup lang="ts">
 import BeginnerShortcut from "../BeginnerShortcut.vue";
+import type { LearningActions } from "../../composables/useCourseWorkspace";
 import { beginnerDiagnosticAnswers } from "../../services/beginnerDiagnostic";
 import { motionDirective as vMotion } from "../../directives/motion";
-import { hasLearningEvidence, measuredMastery, qaFeedbackLabel, readSavedIds, serviceFailure, verificationUnavailable } from "../../services/workspaceState";
+import { hasLearningEvidence, measuredMastery, isReviewedAnswer, qaFeedbackLabel, readSavedIds, serviceFailure, verificationUnavailable } from "../../services/workspaceState";
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 
 import {
@@ -43,10 +44,11 @@ import ClassroomCodeExample from "./ClassroomCodeExample.vue";
 import { readBoardNotes, type BoardNotes, type BoardNotesByBeat } from "./boardTools";
 import { selectDialogueHistory } from "./dialogueHistory";
 
-const props = defineProps<{ studentId: string; genericMode?: boolean; theme: PaletteId }>();
+const props = defineProps<{
+  studentId: string; profile: LearnerProfile | null; profileError: string;
+  actions: LearningActions; genericMode?: boolean; theme: PaletteId;
+}>();
 const dispatch = defineEmits<{
-  profileUpdated: [profile: LearnerProfile];
-  profileResolved: [profile: LearnerProfile | null];
   openKnowledgeMap: [];
   requestGenericMode: [];
   requestAssessment: [];
@@ -75,8 +77,7 @@ const currentIndex = ref(0);
 const furthestIndex = ref(0);
 const loading = ref(true);
 const initializing = ref(false);
-const learningContextError = ref("");
-const contextLoading = ref(false);
+const classroomRequest = new AbortController();
 const error = ref("");
 const selectedChoice = ref("");
 const checkpointResult = ref<ClassroomCheckpointResult | null>(null);
@@ -101,14 +102,14 @@ const dialogueLoading = ref(false);
 const dialogueError = ref("");
 const dialogueComposer = ref<HTMLTextAreaElement | null>(null);
 const lessonComplete = ref(false);
-const learnerProfile = ref<LearnerProfile | null>(null);
+const learnerProfile = computed(() => props.profile);
 const hasObjectiveProfile = computed(() => hasLearningEvidence(learnerProfile.value));
 const diagnostic = ref<DiagnosticQuiz | null>(null);
 const diagnosticResult = ref<DiagnosticSubmissionResult | null>(null);
 const diagnosticAnswers = ref<Record<string, string>>({});
 const baselineOpen = ref(false);
 const baselineLoading = ref(false);
-const diagnosticLoading = ref(true);
+const diagnosticLoading = ref(false);
 const learningPlan = ref<ClassroomLesson | null>(null);
 const planLoading = ref(false);
 const dailyMinutes = ref(30);
@@ -317,7 +318,7 @@ const averageMastery = computed(() => {
 const lessonTargetMastery = computed(() => {
   if (!lesson.value || !learnerProfile.value) return null;
   const ids = new Set(lesson.value.knowledge_point_ids);
-  const items = learnerProfile.value.mastery.filter((item) => ids.has(item.knowledge_point_id));
+  const items = measuredMastery(learnerProfile.value).filter((item) => ids.has(item.knowledge_point_id));
   return items.length
     ? Math.round(items.reduce((sum, item) => sum + item.score, 0) / items.length * 100)
     : null;
@@ -643,58 +644,17 @@ function announceBeat(): void {
   if (commentary) pushMessage(commentary.role, commentary.message, "reply");
 }
 
-async function ensureProfile(isCorrect = true): Promise<void> {
-  try {
-    const profile = await api.profile(props.studentId, "python");
-    if (!componentActive) return;
-    learnerProfile.value = profile;
-    emit("profileUpdated", profile);
-    emit("profileResolved", profile);
-  } catch (cause) {
-    if (!componentActive) return;
-    if (!(cause instanceof ApiError) || cause.status !== 404) throw cause;
-    const result = await api.assess(props.studentId, "python", [
-      { knowledge_point_id: "PY-LIST-03", is_correct: isCorrect },
-    ]);
-    if (!componentActive) return;
-    learnerProfile.value = result.profile;
-    emit("profileUpdated", result.profile);
-    emit("profileResolved", result.profile);
-  }
-}
-
-async function loadLearningContext(): Promise<void> {
-  if (contextLoading.value) return;
-  contextLoading.value = true;
-  try {
-    const profile = await api.profile(props.studentId, "python");
-    if (!componentActive) return;
-    learnerProfile.value = profile;
-    learningContextError.value = "";
-    emit("profileUpdated", learnerProfile.value);
-    emit("profileResolved", learnerProfile.value);
-  } catch (cause) {
-    if (!componentActive) return;
-    if (cause instanceof ApiError && cause.status === 404) {
-      learnerProfile.value = null;
-      learningContextError.value = "尚未读取到学情档案，已保存的课堂仍可继续；需要时可重试同步。";
-      emit("profileResolved", null);
-    } else {
-      learningContextError.value = "学情同步暂时失败，已保留当前课堂与上次进度。";
-    }
-  } finally {
-    contextLoading.value = false;
-  }
-  if (componentActive) await loadDiagnosticContext();
-}
-
 async function loadDiagnosticContext(): Promise<void> {
+  if (diagnosticLoading.value) return;
   diagnosticLoading.value = true;
   try {
-    const quiz = await api.diagnostic("python", hasObjectiveProfile.value ? "reassessment" : "initial");
-    if (componentActive) diagnostic.value = quiz;
+    const phase = hasObjectiveProfile.value ? "reassessment" : "initial";
+    const quiz = await api.diagnostic("python", phase, classroomRequest.signal);
+    if (!componentActive) return;
+    diagnostic.value = quiz;
+    assessmentIndex.value = Math.min(assessmentIndex.value, quiz.items.length - 1);
   } catch (cause) {
-    showFeedback(`能力诊断暂时不可用。${serviceFailure(cause)}`);
+    if (componentActive) showFeedback(`能力诊断暂时不可用。${serviceFailure(cause)}`);
   } finally {
     diagnosticLoading.value = false;
   }
@@ -742,9 +702,7 @@ async function submitBaseline(): Promise<void> {
   baselineLoading.value = true;
   showFeedback("正在分析答案并更新学习画像…");
   try {
-    const result = await api.submitDiagnostic(
-      props.studentId,
-      "python",
+    const result = await props.actions.submitAssessment(
       diagnostic.value.phase,
       diagnostic.value.items.map((item) => ({
         exercise_id: item.exercise_id,
@@ -755,9 +713,6 @@ async function submitBaseline(): Promise<void> {
     diagnosticResult.value = result;
     diagnosticAnalysis.value = result.analysis;
     savePlanPreferences();
-    learnerProfile.value = result.profile;
-    emit("profileUpdated", result.profile);
-    emit("profileResolved", result.profile);
     baselineOpen.value = false;
     retakeActive.value = false;
     assessmentResultVisible.value = true;
@@ -765,7 +720,8 @@ async function submitBaseline(): Promise<void> {
     planConfirmed.value = false;
     localStorage.removeItem(planConfirmationKey());
     diagnosticAnswers.value = {};
-    await loadDiagnosticContext();
+    diagnostic.value = null;
+    assessmentIndex.value = 0;
     showFeedback(`能力基线已建立：${result.correct_count}/${result.total_count}，助教已获得最新学情。`);
   } catch (cause) {
     showFeedback(cause instanceof Error ? cause.message : "能力基线提交失败，请重试。");
@@ -807,7 +763,7 @@ async function restartAssessment(): Promise<void> {
   diagnosticLoading.value = true;
   showFeedback("正在准备一组新的阶段重测题…");
   try {
-    const quiz = await api.diagnostic("python", "reassessment");
+    const quiz = await api.diagnostic("python", "reassessment", classroomRequest.signal);
     if (!componentActive) return;
     diagnostic.value = quiz;
     assessmentResultVisible.value = false;
@@ -1139,7 +1095,7 @@ async function loadLesson(targetLessonId = activeLessonId.value): Promise<void> 
   loading.value = true;
   error.value = "";
   try {
-    const loaded = await api.classroomLesson(targetLessonId);
+    const loaded = await api.classroomLesson(targetLessonId, classroomRequest.signal);
     if (componentActive) applyLesson(loaded);
   } catch (cause) {
     error.value = cause instanceof ApiError && cause.status === 404
@@ -1250,9 +1206,7 @@ async function submitCode(task: ClassroomCodeTaskData, sourceCode: string, homew
   showFeedback("代码已提交，正在隔离环境中运行公开样例和隐藏测试…");
   try {
     const submittedLesson = lesson.value;
-    await ensureProfile(true);
-    if (!componentActive || lesson.value !== submittedLesson) return;
-    const result = await api.submit(props.studentId, "python", task.exercise_id, {
+    const result = await props.actions.submitExercise(task.exercise_id, {
       language: "python",
       source_code: sourceCode,
     });
@@ -1265,14 +1219,6 @@ async function submitCode(task: ClassroomCodeTaskData, sourceCode: string, homew
       showFeedback("验证服务暂不可用，本次未产生代码成绩；请稍后重试。");
       return;
     }
-    const updatedProfile: LearnerProfile = {
-      student_id: props.studentId,
-      course_id: "python",
-      mastery: result.mastery_updated,
-    };
-    learnerProfile.value = updatedProfile;
-    emit("profileUpdated", updatedProfile);
-    emit("profileResolved", updatedProfile);
     if (result.verification?.accepted) {
       const role: ClassroomRole = homework ? "teacher" : "ta";
       pushMessage(
@@ -1386,7 +1332,7 @@ async function askRole(): Promise<void> {
       result.role,
       result.answer,
       "reply",
-      result.status === "answered" && !result.trace.some((step) => step.status === "degraded") ? "approved" : "limited",
+      isReviewedAnswer(result) ? "approved" : "limited",
       result.citations.length,
       undefined,
       result.scope_notice ?? undefined,
@@ -1395,7 +1341,8 @@ async function askRole(): Promise<void> {
       result.citations,
     );
     const finalTrace = result.trace.at(-1)?.detail ?? "";
-    if (result.trace.some((step) => step.status === "degraded")) {
+    if ((result.status === "answered" && !isReviewedAnswer(result))
+      || result.trace.some(step => step.status === "degraded")) {
       showFeedback(qaFeedbackLabel(result));
       return;
     }
@@ -1433,7 +1380,10 @@ async function initializeClassroom(): Promise<void> {
     if (savedLesson === SECOND_LESSON_ID || savedLesson?.startsWith("python-adaptive--")) {
       activeLessonId.value = savedLesson;
     }
-    await Promise.all([loadLesson(), loadLearningContext()]);
+    const needsQuiz = (!hasObjectiveProfile.value && !props.genericMode)
+      || savedSession?.retakeActive || savedSession?.baselineOpen
+      || Object.keys(savedSession?.diagnosticAnswers ?? {}).length > 0;
+    await Promise.all([loadLesson(), needsQuiz ? loadDiagnosticContext() : undefined]);
     if (!componentActive) return;
     const restored = savedSession ? restoreSession(savedSession) : false;
     sessionReady = Boolean(lesson.value);
@@ -1458,12 +1408,12 @@ onBeforeUnmount(() => {
   if (feedbackDismissTimer) clearTimeout(feedbackDismissTimer);
   emit("focusChanged", false);
   componentActive = false;
+  classroomRequest.abort();
 });
 </script>
 
 <template>
   <section class="immersive-lesson" :inert="exitDialogOpen">
-    <div v-if="learningContextError && lesson && !loading && !initializing" class="classroom-sync-notice" role="status"><span>{{ learningContextError }}</span><button :disabled="contextLoading" @click="loadLearningContext">{{ contextLoading ? "同步中…" : "重试同步学情" }}</button></div>
     <div v-if="initializing || loading || (diagnosticLoading && !sessionReady)" class="classroom-loading"><i></i><strong>正在读取课程与能力测评…</strong><span>只需几秒，我们先了解你的起点</span></div>
     <div v-else-if="error && !lesson" class="classroom-error"><strong>暂时没能进入教室</strong><p>{{ error }}</p><button @click="initializeClassroom">重新准备</button></div>
 
@@ -1540,11 +1490,13 @@ onBeforeUnmount(() => {
       <footer><button class="secondary" @click="restartAssessment">{{ retakeEntryLabel }}</button><button class="primary" :aria-disabled="!learningPlan || planLoading" @click="requestEnterPersonalizedClassroom">确认安排，进入课堂 <span>→</span></button></footer>
     </section>
 
-    <section v-else-if="!hasObjectiveProfile && !props.genericMode && !(learningContextError && (planConfirmed || sessionBeatSnapshot.length))" class="assessment-gate">
+    <section v-else-if="!hasObjectiveProfile && !props.genericMode && !(props.profileError && (planConfirmed || sessionBeatSnapshot.length))" class="assessment-gate">
       <header><div><b>能力摸底</b><small>{{ diagnostic?.items.length ?? 12 }} 道跨层级短题，约 8 分钟，不计入成绩</small></div></header>
       <BeginnerShortcut v-if="diagnostic?.phase === 'initial'" :busy="baselineLoading" :disabled="diagnosticLoading" @skip="skipInitialBaseline" />
       <p class="honest-answer-note">这是跨知识点抽样摸底，题号表示测评顺序，不代表教材章节。未抽到的知识点不视为已掌握，后续课堂和练习会继续补充证据。</p>
-      <template v-if="!assessmentStarted">
+      <button v-if="assessmentStarted && !diagnostic" class="secondary" :disabled="diagnosticLoading"
+        @click="loadDiagnosticContext">{{ diagnosticLoading ? "正在同步题目…" : "重新载入题目" }}</button>
+      <template v-else-if="!assessmentStarted">
         <div class="assessment-welcome">
           <div><h1>先了解你的 Python 基础</h1><p>你可以先说说学习经历，也可以直接完成几道短题。助教会以客观测评为主、自述为辅，安排合适的起点、讲解节奏和后续练习。</p></div>
         </div>
@@ -1709,6 +1661,8 @@ onBeforeUnmount(() => {
             :hint="hint"
             :hint-loading="hintLoading"
             label="随堂练习"
+            :needs-assessment="!learnerProfile"
+            @assessment="emit('requestAssessment')"
             @submit="submitCode(lesson.practice, practiceCode)"
             @hint="requestHint(lesson.practice)"
           />
@@ -1735,6 +1689,8 @@ onBeforeUnmount(() => {
             :hint="hint"
             :hint-loading="hintLoading"
             label="课后作业"
+            :needs-assessment="!learnerProfile"
+            @assessment="emit('requestAssessment')"
             @submit="submitCode(lesson.homework, homeworkCode, true)"
             @hint="requestHint(lesson.homework)"
           />

@@ -11,6 +11,23 @@ from app.modules.course_content import (
 client = TestClient(app)
 
 
+def test_public_catalog_is_reusable_without_sharing_mutable_student_views() -> None:
+    from unittest.mock import patch
+
+    repository = CoursePackRepository()
+    points = repository.list_knowledge_points("python")
+    activities = repository.list_activities("python")
+    points[0].concepts.append("local annotation")
+    activities[0].source_refs.clear()
+    activities[0].title = "temporary title"
+    with patch.object(repository, "_load_path", side_effect=AssertionError("reparsed YAML")):
+        assert "local annotation" not in repository.list_knowledge_points("python")[0].concepts
+        first = repository.list_activities("python")[0]
+        assert first.title != "temporary title"
+        assert first.source_refs
+    assert all(item.course == "c" for item in repository.list_activities("c"))
+
+
 def test_lists_three_courses_with_real_progress() -> None:
     response = client.get("/api/v1/courses")
 
@@ -29,16 +46,12 @@ def test_lists_real_python_knowledge_points() -> None:
     payload = response.json()
     assert payload["course_id"] == "python"
     assert len(payload["items"]) == 40
-    function = next(
-        item for item in payload["items"] if item["id"] == "PY-FUNC-01"
-    )
+    function = next(item for item in payload["items"] if item["id"] == "PY-FUNC-01")
     assert function["title"] == "函数定义与调用"
     assert len(function["concepts"]) >= 3
     assert function["source_refs"]
 
-    detail = client.get(
-        "/api/v1/courses/python/knowledge-points/PY-FUNC-01"
-    ).json()
+    detail = client.get("/api/v1/courses/python/knowledge-points/PY-FUNC-01").json()
     assert detail["lesson"]["key_points"]
 
 
@@ -50,18 +63,12 @@ def test_course_detail_returns_404_for_unknown_record() -> None:
 
 
 def test_activity_never_exposes_answer_keys_or_hidden_tests() -> None:
-    objective = client.get(
-        "/api/v1/courses/python/activities/PY-BASE-01-Q1"
-    ).json()
+    objective = client.get("/api/v1/courses/python/activities/PY-BASE-01-Q1").json()
     code = client.get("/api/v1/courses/python/activities/PY-FUNC-01-C1").json()
 
     assert "accepted_answers" not in objective["evaluation"]
-    assert all(
-        test["visibility"] == "public" for test in code["evaluation"]["tests"]
-    )
-    assert not any(
-        test["visibility"] == "hidden" for test in code["evaluation"]["tests"]
-    )
+    assert all(test["visibility"] == "public" for test in code["evaluation"]["tests"])
+    assert not any(test["visibility"] == "hidden" for test in code["evaluation"]["tests"])
 
 
 def test_filters_activities_by_knowledge_point() -> None:
@@ -104,9 +111,7 @@ def test_exposes_beginner_scaffolding_without_hidden_tests() -> None:
     assert activity["public_examples"][0]["expected_output"] == "8\n"
     assert activity["reflection_prompt"]
     assert activity["source_adaptation"]["source_id"] == "SRC-PY-EXERCISM-TRACK"
-    assert all(
-        test["visibility"] == "public" for test in activity["evaluation"]["tests"]
-    )
+    assert all(test["visibility"] == "public" for test in activity["evaluation"]["tests"])
 
 
 def test_filters_after_class_activities_for_a_knowledge_point() -> None:

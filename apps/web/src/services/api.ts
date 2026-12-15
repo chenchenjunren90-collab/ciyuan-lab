@@ -126,6 +126,27 @@ export interface QaResponse {
     status: "completed" | "degraded" | "blocked"; detail: string;
   }>;
 }
+
+export function hasAnswerSources(result: QaResponse): boolean {
+  return Array.isArray(result.citations) && result.citations.length > 0
+    && result.citations.every(item =>
+      typeof item?.source_id === "string" && item.source_id.trim()
+      && typeof item.chunk_id === "string" && item.chunk_id.trim()
+    );
+}
+
+// A blocked course search can be followed by a reviewed online supplement.
+// Only the supervisor's rejection blocks that response.
+function courseAnswer(result: QaResponse): QaResponse {
+  if (result.status !== "answered") return result;
+  const rejected = result.trace.some(step => step.component === "quality_supervisor" && step.status === "blocked");
+  if (hasAnswerSources(result) && !rejected) return result;
+  return {
+    ...result, status: "insufficient_evidence", citations: [],
+    answer: rejected ? "本次回答未通过审核，请换个问法。" : "依据不足，暂时无法提供可核验的回答。",
+  };
+}
+
 export type ClassroomRole = "teacher" | "ta" | "peer_cautious" | "peer_debugger" | "peer_summarizer";
 export interface ClassroomDialogueTurn {
   role: ClassroomRole | "student";
@@ -233,7 +254,10 @@ async function request<T>(
   timeoutMs: number = defaultTimeoutMs
 ): Promise<T> {
   const controller = new AbortController();
-  const timeoutId = globalThis.setTimeout(() => controller.abort(), timeoutMs);
+  const cancel = () => controller.abort();
+  const timeoutId = globalThis.setTimeout(cancel, timeoutMs);
+  if (options.signal?.aborted) cancel();
+  else options.signal?.addEventListener("abort", cancel, { once: true });
   const accessCode = getAccessCode();
 
   try {
@@ -247,6 +271,7 @@ async function request<T>(
       },
       signal: controller.signal
     });
+    if (options.signal?.aborted) throw new DOMException("Cancelled", "AbortError");
     if (!response.ok) {
       let message = `请求失败（${response.status}）`;
       try {
@@ -265,19 +290,26 @@ async function request<T>(
       if (response.status === 404 && /^(activity not found|course record not found)/i.test(message)) {
         message = "这项学习内容暂时无法打开，请刷新课程目录后重试。";
       }
-      if (response.status === 403 && message === ACCESS_CODE_REQUIRED_DETAIL) {
+      if (response.status === 404 && /^learner profile not found/i.test(message)) {
+        message = "当前课程还没有学习档案，请先完成能力摸底。";
+      }
+      if (!options.signal?.aborted && response.status === 403 && message === ACCESS_CODE_REQUIRED_DETAIL) {
         globalThis.dispatchEvent(new Event(ACCESS_CODE_REQUIRED_EVENT));
       }
       throw new ApiError(response.status, message);
     }
-    return (await response.json()) as T;
+    const result = (await response.json()) as T;
+    if (options.signal?.aborted) throw new DOMException("Cancelled", "AbortError");
+    return result;
   } catch (error) {
+    if (options.signal?.aborted) throw new DOMException("Cancelled", "AbortError");
     if (error instanceof ApiError) throw error;
     if (error instanceof DOMException && error.name === "AbortError") {
       throw new ApiError(408, "请求超时，请检查服务状态后重试");
     }
     throw error;
   } finally {
+    options.signal?.removeEventListener("abort", cancel);
     globalThis.clearTimeout(timeoutId);
   }
 }
@@ -290,21 +322,22 @@ export function fetchApiHealth(
 }
 
 export const api = {
-  courses: () => request<CourseSummary[]>("/api/v1/courses"),
-  knowledgePoints: (courseId: CourseId) =>
-    request<{ course_id: CourseId; items: KnowledgePoint[] }>(`/api/v1/courses/${courseId}/knowledge-points`),
+  courses: (signal?: AbortSignal) => request<CourseSummary[]>("/api/v1/courses", { signal }),
+  knowledgePoints: (courseId: CourseId, signal?: AbortSignal) =>
+    request<{ course_id: CourseId; items: KnowledgePoint[] }>(`/api/v1/courses/${courseId}/knowledge-points`, { signal }),
   knowledgePoint: (courseId: CourseId, knowledgePointId: string) =>
     request<KnowledgePointDetail>(`/api/v1/courses/${courseId}/knowledge-points/${knowledgePointId}`),
   activities: (
     courseId: CourseId,
-    filters: { knowledgePointId?: string; learningStage?: ActivitySummary["learning_stage"] } = {}
+    filters: { knowledgePointId?: string; learningStage?: ActivitySummary["learning_stage"] } = {},
+    signal?: AbortSignal,
   ) => {
     const params = new URLSearchParams();
     if (filters.knowledgePointId) params.set("knowledge_point_id", filters.knowledgePointId);
     if (filters.learningStage) params.set("learning_stage", filters.learningStage);
     const query = params.toString();
     return request<ActivitySummary[]>(
-      `/api/v1/courses/${courseId}/activities${query ? `?${query}` : ""}`
+      `/api/v1/courses/${courseId}/activities${query ? `?${query}` : ""}`, { signal }
     );
   },
   activity: (courseId: CourseId, activityId: string) =>
@@ -320,12 +353,12 @@ export const api = {
   ) => request<GeneratedScenarioProject>(`/api/v1/courses/${courseId}/scenario-projects/generate`, {
     method: "POST", body: JSON.stringify({ course_id: courseId, ...payload })
   }, fetch, aiTimeoutMs),
-  profile: (studentId: string, courseId: CourseId) =>
-    request<LearnerProfile>(`/api/v1/profile?student_id=${encodeURIComponent(studentId)}&course_id=${courseId}`),
-  plan: (studentId: string, courseId: CourseId) =>
+  profile: (studentId: string, courseId: CourseId, signal?: AbortSignal) =>
+    request<LearnerProfile>(`/api/v1/profile?student_id=${encodeURIComponent(studentId)}&course_id=${courseId}`, { signal }),
+  plan: (studentId: string, courseId: CourseId, signal?: AbortSignal) =>
     request<Plan>(
       `/api/v1/plan?student_id=${encodeURIComponent(studentId)}&course_id=${courseId}`,
-      {}, fetch, aiTimeoutMs
+      { signal }, fetch, aiTimeoutMs
     ),
   nextActivity: (studentId: string, courseId: CourseId) =>
     request<NextActivity>(
@@ -336,8 +369,13 @@ export const api = {
     request<AssessmentResult>("/api/v1/assessments", {
       method: "POST", body: JSON.stringify({ student_id: studentId, course_id: courseId, answers })
     }, fetch, aiTimeoutMs),
-  diagnostic: (courseId: CourseId, phase: DiagnosticPhase) =>
-    request<DiagnosticQuiz>(`/api/v1/diagnostics?course_id=${courseId}&phase=${phase}`),
+  diagnostic: async (courseId: CourseId, phase: DiagnosticPhase, signal?: AbortSignal) => {
+    const quiz = await request<DiagnosticQuiz>(`/api/v1/diagnostics?course_id=${courseId}&phase=${phase}`, { signal });
+    if (quiz.course_id !== courseId || quiz.phase !== phase || !quiz.items?.length) {
+      throw new Error("当前测评题目不完整，请重新载入。");
+    }
+    return quiz;
+  },
   submitDiagnostic: (
     studentId: string, courseId: CourseId, phase: DiagnosticPhase,
     answers: Array<{ exercise_id: string; response: string }>
@@ -357,11 +395,14 @@ export const api = {
       fetch,
       aiTimeoutMs
     ),
-  ask: (studentId: string, courseId: CourseId, question: string, knowledgePointId?: string) => request<QaResponse>("/api/v1/qa", {
-    method: "POST", body: JSON.stringify({ student_id: studentId, course_id: courseId, question, knowledge_point_id: knowledgePointId })
-  }, fetch, aiTimeoutMs),
-  classroomLesson: (lessonId: string) =>
-    request<ClassroomLesson>(`/api/v1/classroom/lessons/${encodeURIComponent(lessonId)}`),
+  ask: (
+    studentId: string, courseId: CourseId, question: string, knowledgePointId?: string, signal?: AbortSignal,
+  ) => request<QaResponse>("/api/v1/qa", {
+    method: "POST", signal,
+    body: JSON.stringify({ student_id: studentId, course_id: courseId, question, knowledge_point_id: knowledgePointId }),
+  }, fetch, aiTimeoutMs).then(courseAnswer),
+  classroomLesson: (lessonId: string, signal?: AbortSignal) =>
+    request<ClassroomLesson>(`/api/v1/classroom/lessons/${encodeURIComponent(lessonId)}`, { signal }),
   nextClassroomSession: (
     studentId: string,
     dailyMinutes: number,

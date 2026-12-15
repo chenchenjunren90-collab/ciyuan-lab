@@ -1,6 +1,62 @@
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { api, ApiError, fetchApiHealth } from "./api";
+
+describe("requests scoped to a workspace", () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  it("cancels a pending question without turning cancellation into a timeout", async () => {
+    const controller = new AbortController();
+    vi.stubGlobal("fetch", (_input: string, init: RequestInit) =>
+      new Promise<Response>((_resolve, reject) => {
+        init.signal?.addEventListener("abort", () => reject(init.signal?.reason));
+      }));
+    const pending = api.ask("test-learner", "c", "如何理解指针？", "C-PTR-01", controller.signal);
+    controller.abort();
+    await expect(pending).rejects.toMatchObject({ name: "AbortError" });
+  });
+
+  it("ignores a late access challenge from the previous course", async () => {
+    const controller = new AbortController();
+    const dispatch = vi.fn();
+    vi.stubGlobal("dispatchEvent", dispatch);
+    vi.stubGlobal("fetch", async () => Response.json({ detail: "access code required" }, { status: 403 }));
+    const pending = api.plan("test-learner", "c", controller.signal);
+    controller.abort();
+    await expect(pending).rejects.toMatchObject({ name: "AbortError" });
+    expect(dispatch).not.toHaveBeenCalled();
+  });
+
+  it("explains how to create a missing learner profile", async () => {
+    vi.stubGlobal("fetch", async () => Response.json({
+      detail: "learner profile not found; complete assessment first",
+    }, { status: 404 }));
+    await expect(api.profile("test-learner", "c")).rejects.toMatchObject({
+      status: 404, message: expect.stringContaining("能力摸底"),
+    });
+  });
+
+  it.each([
+    { course_id: "python", phase: "initial", items: [{}] },
+    { course_id: "c", phase: "reassessment", items: [{}] },
+    { course_id: "c", phase: "initial", items: [] },
+  ])("rejects a wrong course, phase, or empty quiz", async quiz => {
+    vi.stubGlobal("fetch", async () => Response.json(quiz));
+    await expect(api.diagnostic("c", "initial")).rejects.toThrow("题目不完整");
+  });
+
+  it.each([
+    { citations: [], trace: [] },
+    { citations: [{ source_id: "s1", chunk_id: " " }], trace: [] },
+    { citations: [{ source_id: "s1", chunk_id: "c1" }], trace: [{ component: "quality_supervisor", status: "blocked" }] },
+  ])("withholds an unsupported or blocked course answer", async response => {
+    vi.stubGlobal("fetch", async () => Response.json({ ...response, status: "answered", answer: "未核实内容" }));
+    const result = await api.ask("test-learner", "c", "如何理解指针？");
+    expect(result.status).toBe("insufficient_evidence");
+    expect(result.answer).not.toContain("未核实内容");
+    expect(result.citations).toEqual([]);
+  });
+});
 
 describe("student-facing exercise feedback", () => {
   it("reads a result from an older API without showing its exercise key", async () => {

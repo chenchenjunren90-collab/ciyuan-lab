@@ -44,6 +44,10 @@ class CoursePackRepository:
 
     def __init__(self, packs_root: Path | str | None = None) -> None:
         self._root = (Path(packs_root) if packs_root else default_packs_root()).resolve()
+        # Packs are immutable during a release. Keep only public summaries, scoped
+        # to this repository so independent checkouts and tests never share data.
+        self._points: dict[CourseId, tuple[KnowledgePointSummary, ...]] = {}
+        self._activities: dict[CourseId, tuple[ActivitySummary, ...]] = {}
 
     def list_courses(self) -> tuple[CourseSummary, ...]:
         return tuple(self.get_course(course_id) for course_id in COURSE_IDS)
@@ -83,10 +87,14 @@ class CoursePackRepository:
         )
 
     def list_knowledge_points(self, course_id: CourseId) -> tuple[KnowledgePointSummary, ...]:
-        return tuple(
-            self._knowledge_point_summary(self._knowledge_point(course_id, self._load_path(path)))
-            for path in self._record_paths(course_id, "concepts")
-        )
+        if course_id not in self._points:
+            self._points[course_id] = tuple(
+                self._knowledge_point_summary(
+                    self._knowledge_point(course_id, self._load_path(path))
+                )
+                for path in self._record_paths(course_id, "concepts")
+            )
+        return tuple(item.model_copy(deep=True) for item in self._points[course_id])
 
     def get_knowledge_point(
         self, course_id: CourseId, knowledge_point_id: str
@@ -97,12 +105,13 @@ class CoursePackRepository:
         )
 
     def list_activities(self, course_id: CourseId) -> tuple[ActivitySummary, ...]:
-        activities: list[ActivitySummary] = []
-        for directory, activity_type in (("exercises", None), ("projects", "project")):
-            for path in self._record_paths(course_id, directory):
-                document = self._load_path(path)
-                activities.append(self._activity_summary(course_id, document, activity_type))
-        return tuple(activities)
+        if course_id not in self._activities:
+            self._activities[course_id] = tuple(
+                self._activity_summary(course_id, self._load_path(path), activity_type)
+                for directory, activity_type in (("exercises", None), ("projects", "project"))
+                for path in self._record_paths(course_id, directory)
+            )
+        return tuple(item.model_copy(deep=True) for item in self._activities[course_id])
 
     def get_activity(self, course_id: CourseId, activity_id: str) -> ActivityDetail:
         for directory, forced_type in (("exercises", None), ("projects", "project")):

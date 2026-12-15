@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Generator
 from datetime import UTC, datetime
+from unittest.mock import patch
 from uuid import UUID
 
 import pytest
@@ -36,9 +37,7 @@ class MemoryLearningStore:
     def register_course_version(self, course: CourseVersion) -> None:
         self.versions.append(course)
 
-    def create_profile(
-        self, *, student_id: str, course_id: CourseId, course_version: str
-    ) -> None:
+    def create_profile(self, *, student_id: str, course_id: CourseId, course_version: str) -> None:
         self.profiles.setdefault(
             (student_id, course_id),
             LearnerProfile(student_id=student_id, course_id=course_id),
@@ -50,9 +49,7 @@ class MemoryLearningStore:
         self.events[event.event_id] = event
         return True
 
-    def project_event(
-        self, *, event_id: UUID, policy: MasteryPolicy
-    ) -> MasteryUpdateResult:
+    def project_event(self, *, event_id: UUID, policy: MasteryPolicy) -> MasteryUpdateResult:
         event = self.events[event_id]
         profile = self.profiles[(event.student_id, event.course_id)]
         existing = next(
@@ -96,9 +93,7 @@ class MemoryLearningStore:
             policy_version=decision.policy_version,
         )
 
-    def get_profile(
-        self, *, student_id: str, course_id: CourseId
-    ) -> LearnerProfile | None:
+    def get_profile(self, *, student_id: str, course_id: CourseId) -> LearnerProfile | None:
         return self.profiles.get((student_id, course_id))
 
 
@@ -139,10 +134,7 @@ def test_self_report_initializes_profile_without_inventing_objective_evidence(
 
     assert response.status_code == 200
     payload = response.json()
-    scores = {
-        item["knowledge_point_id"]: item["score"]
-        for item in payload["profile"]["mastery"]
-    }
+    scores = {item["knowledge_point_id"]: item["score"] for item in payload["profile"]["mastery"]}
     assert scores == {}
     assert "未计入客观学习证据或更新掌握度" in payload["plan"]["next_activity"]["reason"]
     assert payload["plan"]["stages"]
@@ -168,15 +160,20 @@ def test_profile_and_next_activity_are_available_after_assessment(
         "/api/v1/profile",
         params={"student_id": "demo-student-2", "course_id": "python"},
     )
-    next_activity = client.get(
-        "/api/v1/next-activity",
-        params={"student_id": "demo-student-2", "course_id": "python"},
-    )
     event_count = len(store.events)
-    plan = client.get(
-        "/api/v1/plan",
-        params={"student_id": "demo-student-2", "course_id": "python"},
-    )
+    params = {"student_id": "demo-student-2", "course_id": "python"}
+    with (
+        patch.object(store, "get_profile", wraps=store.get_profile) as read_profile,
+        patch(
+            "app.modules.orchestration.service.load_course_catalog",
+            side_effect=AssertionError("reparsed the released catalog"),
+        ),
+    ):
+        next_activity = client.get("/api/v1/next-activity", params=params)
+        read_profile.assert_called_once_with(**params)
+        read_profile.reset_mock()
+        plan = client.get("/api/v1/plan", params=params)
+        read_profile.assert_called_once_with(**params)
 
     assert profile.status_code == 200
     assert profile.json()["mastery"] == []
@@ -198,9 +195,7 @@ def test_two_learners_keep_independent_profiles(
             json={
                 "student_id": student_id,
                 "course_id": "python",
-                "answers": [
-                    {"knowledge_point_id": "PY-BASE-01", "is_correct": is_correct}
-                ],
+                "answers": [{"knowledge_point_id": "PY-BASE-01", "is_correct": is_correct}],
             },
         )
         assert response.status_code == 200
@@ -276,7 +271,8 @@ def test_diagnostic_hides_answers_and_server_grades_submission(
     assert all("accepted_answers" not in item for item in quiz["items"])
     assert all(item["skill_atoms"] for item in quiz["items"])
     assert all(
-        item["options"][-1] == {
+        item["options"][-1]
+        == {
             "id": "UNKNOWN",
             "text": "我不知道 / 还没有学过",
         }
@@ -292,10 +288,13 @@ def test_diagnostic_hides_answers_and_server_grades_submission(
             for option in record.evaluation["options"]
             if option["id"] in accepted_source_ids
         }
-        correct_positions.append(next(
-            index for index, option in enumerate(item["options"][:-1])
-            if option["text"] in accepted_texts
-        ))
+        correct_positions.append(
+            next(
+                index
+                for index, option in enumerate(item["options"][:-1])
+                if option["text"] in accepted_texts
+            )
+        )
     assert set(correct_positions) == {0, 1, 2, 3}
     assert max(correct_positions.count(position) for position in range(4)) <= 3
     answers = [
@@ -316,9 +315,7 @@ def test_diagnostic_hides_answers_and_server_grades_submission(
     assert result.status_code == 200
     payload = result.json()
     assert payload["total_count"] == 12
-    assert payload["correct_count"] == sum(
-        item["correct"] for item in payload["item_results"]
-    )
+    assert payload["correct_count"] == sum(item["correct"] for item in payload["item_results"])
     assert payload["unknown_count"] == 0
     assert all(item["unknown"] is False for item in payload["item_results"])
     assert len(store.events) == 12
@@ -397,10 +394,7 @@ def test_diagnostic_detects_later_skill_with_missing_prerequisite(
             for option in record.evaluation["options"]
             if option["id"] in accepted_source_ids
         }
-        accepted = {
-            option["id"] for option in item["options"]
-            if option["text"] in accepted_texts
-        }
+        accepted = {option["id"] for option in item["options"] if option["text"] in accepted_texts}
         response = next(iter(accepted))
         if item["exercise_id"] == "PY-BASE-02-Q1":
             response = next(

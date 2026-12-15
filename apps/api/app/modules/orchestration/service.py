@@ -10,6 +10,7 @@ out, is rate limited, or returns an invalid selection.
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
+from functools import lru_cache
 from typing import Protocol
 
 from app.modules.learner_profile.models import LearnerProfile
@@ -151,6 +152,12 @@ class LearningPlanner:
         return None
 
 
+@lru_cache(maxsize=3)
+def _released_catalog(course_id: str) -> CourseCatalog:
+    """Only immutable, packaged course data is shared between requests."""
+    return load_course_catalog(course_id)
+
+
 def build_learning_planner(
     *,
     course_id: str,
@@ -160,7 +167,11 @@ def build_learning_planner(
     top_k: int = 5,
 ) -> LearningPlanner:
     """Convenience factory loading the real course catalog from disk."""
-    catalog = load_course_catalog(course_id, packs_root=packs_root)
+    catalog = (
+        _released_catalog(course_id)
+        if packs_root is None
+        else load_course_catalog(course_id, packs_root=packs_root)
+    )
     return LearningPlanner(
         catalog=catalog,
         profile_provider=profile_provider,

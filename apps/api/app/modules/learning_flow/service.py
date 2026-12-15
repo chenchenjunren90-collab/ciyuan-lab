@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from datetime import UTC, datetime
-from typing import Protocol, cast
+from typing import Protocol
 from uuid import UUID, uuid4
 
 from app.modules.course_content.models import CourseId
@@ -119,7 +119,7 @@ class LearningFlowService:
                 self._repository.project_event(event_id=event.event_id, policy=self._policy)
 
         profile = self._require_profile(student_id=student_id, course_id=course_id)
-        next_activity = await self._next_activity(student_id=student_id, course_id=course_id)
+        next_activity = await self._next_activity(student_id, course_id, profile)
         if not objective_evidence:
             next_activity = PlannedActivity(
                 activity_id=next_activity.activity_id,
@@ -149,10 +149,8 @@ class LearningFlowService:
         """Rebuild the current plan from persisted evidence without writing new events."""
         self._validate_student_id(student_id)
         profile = self._require_profile(student_id=student_id, course_id=course_id)
-        next_activity = await self._next_activity(student_id=student_id, course_id=course_id)
-        knowledge_point_ids = [
-            item.id for item in self._courses.list_knowledge_points(course_id)
-        ]
+        next_activity = await self._next_activity(student_id, course_id, profile)
+        knowledge_point_ids = [item.id for item in self._courses.list_knowledge_points(course_id)]
         return AssessmentOutcome(
             profile=profile,
             stages=self._build_stages(
@@ -166,16 +164,17 @@ class LearningFlowService:
 
     async def next_activity(self, *, student_id: str, course_id: CourseId) -> PlannedActivity:
         self._validate_student_id(student_id)
-        self._require_profile(student_id=student_id, course_id=course_id)
-        return await self._next_activity(student_id=student_id, course_id=course_id)
+        profile = self._require_profile(student_id=student_id, course_id=course_id)
+        return await self._next_activity(student_id, course_id, profile)
 
-    async def _next_activity(self, *, student_id: str, course_id: CourseId) -> PlannedActivity:
+    async def _next_activity(
+        self, student_id: str, course_id: CourseId, profile: LearnerProfile
+    ) -> PlannedActivity:
+        # The planner validates both IDs. Use the same evidence snapshot for
+        # its whitelist, the returned profile and the stage explanations.
         planner = build_learning_planner(
             course_id=course_id,
-            profile_provider=lambda student_id, requested_course_id: self._repository.get_profile(
-                student_id=student_id,
-                course_id=cast(CourseId, requested_course_id),
-            ),
+            profile_provider=lambda _student, _course: profile,
             model_adapter=self._model_adapter,
             top_k=12,
         )
